@@ -94,6 +94,9 @@ URL exactly, including its spelling, query parameters and fragment.
 | `not_found` | `id`, `status` | A definitive GUID miss, deleted asset or known non-concept asset type. |
 | `error` | `id`, `status`, `code` | Temporary failure for this identifier; `code` is `UPSTREAM_UNAVAILABLE`. |
 
+An upstream entity with an empty `typeName` is currently treated as a non-concept
+and reported as `not_found`.
+
 A processed batch returns HTTP 200, including batches containing only definitive
 misses or a mix of results and item errors. If every lookup is unavailable, the
 adapter returns HTTP 503 instead. Catalog timeouts and authentication failures
@@ -127,6 +130,9 @@ HTTP errors have this shape:
 | 429 | `RATE_LIMITED` | Apply the caller's retry budget. |
 | 500 | `INTERNAL_ERROR` | Apply the caller's retry budget; use `X-Request-ID` for support. |
 | 503 | `UPSTREAM_UNAVAILABLE` | Check catalog availability/access and apply the caller's retry budget. |
+
+The generated `/openapi.json` also lists an automatic 422 response for lookup;
+invalid lookup input actually returns 400, as documented in the published specification.
 
 The adapter has no built-in caller-role policy or rate limiter; 403 and 429 are
 reserved for such deployment policies. Catalog 401/403 responses are upstream
@@ -263,16 +269,7 @@ It does not verify OAuth credentials, permissions or catalog availability. See
 [Docker](../tech-adapter/docs/docker.md) and [Helm](deployment.md) for deployment.
 
 Lookup responses and completion logs include a correlation ID through
-`X-Request-ID`. Lookup does not log raw bodies, auth headers or upstream error
-payloads. Other routes still use the legacy request/response-body logger: do not
-send secrets in picker metadata or descriptors, and review log access and retention.
-
-### Known limitations
-
-The generated `/openapi.json` currently includes an automatic 422 response for
-lookup, although invalid lookup input returns 400. The published specifications
-document the actual 400 response.
-
-An upstream entity with an empty string `typeName` currently follows the
-non-concept `not_found` branch rather than producing an availability error.
-This malformed-payload edge case needs stricter type validation and a regression test.
+`X-Request-ID`. The business concept routes bypass the legacy
+request/response-body logger; lookup does not log raw bodies, auth headers or
+upstream error payloads. Lifecycle routes still use that logger: do not put
+secrets in descriptors, and review log access and retention.

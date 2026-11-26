@@ -4,12 +4,16 @@ This document describes the High Level Design of the Atlan Data Catalog Plugin f
 The source diagrams can be found and edited in the [accompanying draw.io file](drawio-diagrams/hld.drawio).
 
 - [Overview](#overview)
+  - [Data Catalog Plugin](#data-catalog-plugin)
+  - [Atlan Data Catalog Plugin](#atlan-data-catalog-plugin)
+  - [Business Concept APIs](#business-concept-apis)
+  - [Prerequisites](#pre-requisites-infrastructure)
 - [Technology Stack](#technology-stack)
-- [Business Concept APIs](#business-concept-apis)
 - [Provisioning](#provisioning)
   - [Provisioning Flow](#provisioning-flow)
 - [Unprovisioning](#unprovisioning)
 - [Validation](#validation)
+- [Update Access Control List](#update-access-control-list)
 - [Idempotency](#idempotency)
 - [Error Handling](#error-handling)
 
@@ -30,7 +34,7 @@ and exposes separate read-only business concept APIs:
 | --- | --- | --- |
 | **validate** | `POST /v1/validate` | Checks if the provided resource descriptor conforms to the expected structure and has all the necessary information to be deployed on the infrastructure |
 | **provision** | `POST /v1/provision` | Publishes metadata to the data catalog |
-| **unprovision** | `POST /v1/unprovision` | Removes the metadata of a system or a single component from the data catalog |
+| **unprovision** | `POST /v1/unprovision` | Removes the catalog metadata represented by the full Data Product descriptor |
 | **entity reference** | `GET /v1/entity/reference?componentId=...` | Returns the reference (id, links, etc) to the Data Catalog entity that refers to the provided Output Port |
 | **concept discovery** | `POST /v1/business-concepts` | Searches active terms and optionally categories, with glossary/name filters and pagination headers |
 | **selection validation** | `POST /v1/business-concepts/validate` | Checks active term GUIDs, optionally within one glossary |
@@ -94,10 +98,10 @@ for implementation boundaries.
 | Component | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Atlan Connection | Pre-configured in Atlan for each target data platform and environment (e.g., one Databricks Connection for production, one for development). The plugin resolves assets under these Connections                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Atlan DataDomain | Pre-configured in Atlan for each Witboost domain. The `qualifiedName` of a top-level domain equals its name (e.g., `finance`). The plugin links DataProducts to the appropriate domain                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Atlan DataDomain | Pre-configured in Atlan for each Witboost domain. Configure its `qualifiedName` or an unambiguous display name; the plugin links DataProducts to the resolved domain. |
 | Atlan credential | Access is granted through an **OAuth 2.0 Client Credentials Grant** — the plugin holds a `client_id` + `client_secret` pair. |
 | Glossary | Pre-configured in Atlan (shared or per-domain), or the plugin can create it if configured to do so                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Custom Metadata type | The plugin creates the `Witboost` Custom Metadata type automatically at startup if it does not exist. **Attributes must be created before any asset that carries them** (see [Provisioning Flow](#provisioning-flow)), and are addressed by their Atlan-generated 22-character attribute ids, never by display name — see [Custom Metadata](#custom-metadata)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Custom Metadata type | When configured to auto-create, the plugin ensures the `Witboost` Custom Metadata type during provisioning. **Attributes must be created before any asset that carries them** (see [Provisioning Flow](#provisioning-flow)), and are addressed by their Atlan-generated 22-character attribute ids, never by display name — see [Custom Metadata](#custom-metadata) |
 
 ## Technology Stack
 
@@ -135,7 +139,11 @@ The plugin receives the **full Data Product descriptor** from Witboost, already 
 
 ### Provisioning Flow
 
-The provisioning executes the following phases sequentially. Each phase must succeed for the next to begin. On any failure, the plugin returns a `FAILED` status with diagnostic detail.
+The following phases group provisioning responsibilities. The plugin first ensures
+metadata definitions and terms, then processes each supported Output Port, and
+finally upserts the DataProduct. Output Port and column term associations happen
+while each Output Port is processed; DataProduct term associations happen after
+its upsert. A failure returns a system error with diagnostic detail.
 
 | Phase | Name | Description |
 | --- | --- | --- |
@@ -146,7 +154,7 @@ The provisioning executes the following phases sequentially. Each phase must suc
 | 4 | Technical Asset Upsert | Create or update the technical asset (Table/View) in Atlan; reconcile columns |
 | 5 | Apply Custom Metadata | Apply `Witboost` Custom Metadata values to managed assets (Table, View, Column) by attribute id (see [Custom Metadata](#custom-metadata)) |
 | 6 | DataProduct Upsert & Linking | Create or update the Atlan `DataProduct` entity under the configured `DataDomain`; re-assert the full asset selection DSL via the SDK on every push; set `daapOutputPortGuids`; apply `Witboost` Custom Metadata to the DataProduct |
-| 7 | Associate Business Terms | Associate the terms ensured in Phase 2 to assets and/or columns via `assignedTerms` |
+| 7 | Associate Business Terms | Associate the terms ensured in Phase 2 to DataProducts, assets and/or columns via `assignedTerms` |
 
 **Important**: Technical assets are created **before** the DataProduct (Phase 4 before
 Phase 6). This is required because the Atlan DataProduct uses an asset selection DSL
@@ -201,11 +209,11 @@ For detailed API-level interactions and the full resolver design, see the [Techn
 
 | Witboost Concept | Atlan Entity | Identity (`qualifiedName`) | Managed By |
 | --- | --- | --- | --- |
-| Domain | DataDomain | `{domain_name}` (e.g., `finance`) | Pre-provisioned by admin |
-| Data Product | DataProduct | `{domain_qn}/product/{normalized_name}-{env}-v{major}` (e.g., `finance/product/risk-finance-production-v0`) | Plugin (upsert) |
+| Domain | DataDomain | Resolved from configured `qualifiedName` or unambiguous display name | Pre-provisioned by admin |
+| Data Product | DataProduct | Requested: `{domain_qn}/product/{normalized_name}-{env}-v{major}`; Atlan may assign a different `qualifiedName` | Plugin (upsert) |
 | Output Port | Table / View (resolved by technology) | Technology-native: `{connection_qn}/{catalog}/{schema}/{object}` | Plugin (upsert or reuse existing) |
 | Column | Column | `{asset_qn}/{column_name}` | Plugin (upsert) |
-| Business Term | GlossaryTerm | `{glossary_qn}/{term_name}` | Plugin (upsert or reuse) |
+| Business Term | GlossaryTerm | Looked up by term and glossary names | Plugin (upsert or reuse) |
 | Connection | Connection | `default/{connector_type}/{epoch}` (e.g., `default/databricks/1692345678`) | Pre-provisioned by admin |
 | Witboost metadata | Custom Metadata (`Witboost`) | N/A — applied as attributes on DataProduct, Table, View, and Column | Plugin (create type + apply) |
 
@@ -213,7 +221,7 @@ For detailed API-level interactions and the full resolver design, see the [Techn
 
 The plugin uses a **resolver registry** to encapsulate all technology-specific logic. For each Output Port, the registry selects the appropriate resolver based on the `technology` field:
 
-- **Databricks Resolver** — extracts `catalogName`, `schemaName`, `tableName` from `specific.*`; constructs the Atlan `qualifiedName` under the configured Databricks Connection
+- **Databricks Resolver** — extracts `catalogNameOP`, `schemaNameOP` and `viewNameOP` from `specific.*`; constructs the Atlan `qualifiedName` under the configured Databricks Connection
 - **Future resolvers** (e.g., Snowflake, BigQuery) — new technologies are added by implementing a single resolver interface, with no changes to the core provisioning flow
 
 ### Connection Model
@@ -234,15 +242,18 @@ The Connection is **not** part of the Data Product model. The Data Product links
 
 ### Identity Strategy
 
-All asset identity in Atlan is based on **`typeName` + `qualifiedName`**. The plugin never stores Atlan GUIDs, making it **stateless** — no local database of ID mappings is needed.
+The plugin has no local database of Atlan ID mappings. It computes technical
+asset identities from **`typeName` + `qualifiedName`** and uses returned GUIDs
+for associations and links. DataProduct lookup also uses a name-based fallback.
 
-- `qualifiedName` is **deterministic**: computable from the descriptor without querying Atlan first
-- Upserting with the same `qualifiedName` updates the existing asset
-- If an asset already exists in Atlan (e.g., crawled by a native connector), the plugin **reuses** it
+- Technical asset `qualifiedName` values are computed from the descriptor and configured Connection.
+- Upserting with the same technical asset `qualifiedName` updates the existing asset.
+- If an asset already exists in Atlan (e.g., crawled by a native connector), the plugin **reuses** it.
 
 #### Data Product Identity
 
-The DataProduct identity is derived from the Witboost Data Product ID, environment, and major version:
+The plugin first constructs a requested DataProduct identity from the Witboost
+Data Product ID, environment, and major version:
 
 ```text
 {domain_qualified_name}/product/{normalized_dp_name}-{environment}-v{major_version}
@@ -256,15 +267,15 @@ Example for `urn:dmb:dp:finance:risk-finance:0` deployed in `production`:
 | Domain | `finance` |
 | Environment | `production` |
 | Display name | `Risk Finance` |
-| **Atlan qualifiedName** | **`finance/product/risk-finance-production-v0`** |
+| **Requested qualifiedName** | **`finance/product/risk-finance-production-v0`** |
 | **Atlan display name** | **`Risk Finance-v0`** |
 
-This encoding ensures:
-
-- **Stable identity**: derived from the Witboost ID, not the display name
-- **Environment isolation**: the same DP deployed in `production` and `development` produces two distinct DataProducts on the same Atlan tenant
-- **Version coexistence**: major versions `v0` and `v1` can coexist as separate DataProducts
-- **Idempotency**: re-provisioning the same DP + environment + version always maps to the same identity
+Atlan may assign its own `qualifiedName`. When the requested identity is not found,
+the plugin searches by display name within the domain and reuses a match. The
+display name includes the major version but **not the environment**, so this
+fallback does not guarantee isolation between environments or between different
+Data Products with the same display name. Use separate Atlan domains or distinct
+display names where isolation is required, and verify the resulting assets in Atlan.
 
 The Witboost Data Product ID is also stored as Custom Metadata on the DataProduct for full traceability.
 
@@ -280,7 +291,7 @@ The Witboost Component ID is stored as Custom Metadata on the technical asset.
 
 ### Custom Metadata
 
-The plugin uses Atlan Custom Metadata to maintain Witboost traceability on managed assets. The Custom Metadata type `Witboost` is created automatically by the plugin at startup if it does not exist.
+The plugin uses Atlan Custom Metadata to maintain Witboost traceability on managed assets. When auto-creation is enabled, it ensures the `Witboost` type during provisioning if it does not exist.
 
 | Attribute            | Applies to                     | Description                                                                       |
 |----------------------|--------------------------------|-----------------------------------------------------------------------------------|
@@ -291,7 +302,7 @@ The plugin uses Atlan Custom Metadata to maintain Witboost traceability on manag
 | Output Port URN      | Table, View, Column            | Witboost Component ID of the Output Port (e.g. `urn:dmb:cmp:...`)                 |
 | Data Product Owner   | DataProduct                    | Witboost Data Product owner                                                       |
 | Dev Group            | DataProduct                    | Witboost dev group                                                                |
-| Witboost Link        | DataProduct, Table, View | Deep link back to the entity in the Witboost Marketplace                          |
+| Witboost Link        | DataProduct, Table, View, Column | Reserved for a Marketplace deep link; currently unset |
 | Last Synced At       | DataProduct, Table, View, Column | Timestamp of the last successful provisioning sync — supports staleness detection |
 
 **Critical implementation constraint**: Atlan addresses custom metadata attributes by
@@ -299,10 +310,8 @@ their **generated 22-character attribute id** (e.g. `K1q8knpp3YZYocUFuRDj6r`), n
 display name. A write keyed by display name is **silently ignored** — Atlan returns no
 error, the value simply does not apply. The plugin must:
 
-1. Resolve each attribute's generated id at startup (or on first use) by reading the
-   `Witboost` typedef back from Atlan and matching on display name, then cache the
-   `{display_name: attribute_id}` mapping for the process lifetime — the actual ids are
-   **tenant-specific** and must never be hardcoded in source.
+1. Use pyatlan's Custom Metadata cache to resolve attribute ids from display names
+   at write time. The ids are **tenant-specific** and must never be hardcoded.
 2. After writing custom metadata to an asset, **read the value back** to confirm it was
    actually applied, at least during initial integration testing against a new tenant.
 
@@ -315,20 +324,22 @@ verification.
 
 | Witboost field | Atlan native field | Entity |
 | --- | --- | --- |
-| Data Product owner | `owner_users` / `owner_groups` | DataProduct, Table/View |
-| Description | `description` | DataProduct, Table/View, Column |
+| Data Product owner | `owner_users` / `owner_groups` | DataProduct |
+| Description | `description` | Table/View, Column |
 | Data Product name | `name` | DataProduct |
 
 ## Unprovisioning
 
 ![Unprovisioning diagram](img/unprovisioning.png)
 
-Unprovisioning removes the metadata created by the plugin for a given Data Product. The operation is idempotent and does not fail if assets are already missing.
+Unprovisioning removes catalog assets matching the descriptor, including assets
+that may have existed before the plugin reused them. Missing assets are skipped;
+the configured Atlan domain must still be resolvable.
 
 The main operations are:
 
 - For each Output Port in the descriptor: archive or delete its technical asset (Table/View) and columns
-- Archive or delete the DataProduct itself, once every Output Port has been processed (skipped only if it was never created)
+- Archive or delete the DataProduct itself, once every Output Port has been processed (skipped if absent or already archived)
 
 The following entities are **never deleted** during unprovisioning, as they are shared infrastructure:
 
@@ -343,6 +354,10 @@ The unprovision strategy is configurable:
 | **Archive** (default) | Marks the asset as deleted in Atlan. The asset is hidden from the UI but remains in the backend | Reversible — an admin can restore the asset | Safe removal |
 | **Purge** | Permanently erases the asset from Atlan's storage, including all metadata and relationships | Irreversible | Permanent clean-up of stale assets, compliance-driven data removal |
 
+`removeData: true` overrides the configured strategy to purge for that request.
+The DataProduct removal path skips an already archived (`DELETED`) DataProduct,
+even when purge is requested. The plugin does not delete underlying platform data.
+
 ## Validation
 
 `POST /v1/validate` returns a `ValidationResult` synchronously. The operation is pure and bounded — it performs descriptor-only checks with no Atlan API calls and no side effects.
@@ -350,29 +365,30 @@ The unprovision strategy is configurable:
 | Check | Detail |
 | --- | --- |
 | Descriptor structure | Valid YAML, required top-level fields present |
-| Data Product fields | Name, domain, version, owner present |
-| Output Ports | At least one Output Port with a supported `technology` |
-| Output Port metadata | Each OP has valid table metadata in `specific.*` |
-| Data Contract | Each OP has a `dataContract.schema` with at least one column |
-| Business Terms | Referenced terms are syntactically valid |
+| Data Product fields | Name and domain are nonempty |
+| Output Ports | At least one Output Port is present; unsupported technologies are skipped |
+| Output Port metadata | Each supported OP has the required technology-specific fields in `specific.*` |
+| Data Contract | Each supported OP has a nonempty `dataContract.schema` |
 
 ## Update Access Control List
 
-`POST /v1/updateacl` is **not applicable** for this Data Catalog Plugin: it does not act as an access-control system for the underlying platform. Asset ownership (`owner_users`/`owner_groups`) is derived from the descriptor and applied as part of provisioning/unprovisioning, not through an independent ACL lifecycle. Atlan's native access controls govern read access to the synchronized metadata. The endpoint always reports a successful no-op rather than an error, since no ACL reconciliation is expected to happen here.
+`POST /v1/updateacl` is **not applicable** for this Data Catalog Plugin: it does not act as an access-control system for the underlying platform. DataProduct ownership (`owner_users`/`owner_groups`) is derived from the descriptor during provisioning, not through an independent ACL lifecycle. Atlan's native access controls govern read access to the synchronized metadata. After parsing a valid request, the endpoint reports a successful no-op.
 
 ## Idempotency
 
-The plugin is designed so that re-provisioning the same Data Product produces the same result without duplications. This is achieved through deterministic identity construction:
+The plugin attempts to reuse existing entities on re-provisioning:
 
 | Entity | Strategy |
 | --- | --- |
-| DataProduct | Upsert by identity derived from Witboost DP ID, environment, and major version |
+| DataProduct | Look up by requested identity, then by versioned display name in the domain |
 | Technical asset | Upsert by platform-native asset identity |
 | Columns | Reconcile: add new, update changed, archive removed |
 | Business Terms | Reuse existing terms; create only if not found |
 | Custom Metadata | Apply idempotently (overwrite on each provision) |
 
-No local state is needed. The descriptor alone is sufficient to compute all identities.
+No local ID mapping is needed. The descriptor and configuration determine the
+requested identities, but DataProduct reuse also depends on Atlan's name-based
+fallback and its isolation caveat described above.
 
 ## Error Handling
 
@@ -380,7 +396,7 @@ The plugin classifies errors into the following categories:
 
 | Category | Examples | Behavior |
 | --- | --- | --- |
-| **Descriptor validation** | Invalid YAML, missing fields, unsupported technology | FAILED at validation, before any Atlan API call |
+| **Descriptor validation** | Invalid YAML or missing required fields | `valid: false` at validation, before any Atlan API call; unsupported technologies are skipped |
 | **Identity resolution** | Resolver cannot compute asset identity from descriptor content | FAILED with diagnostic detail |
 | **Atlan API 4xx** | Permission denied, not found, conflict | FAILED immediately — non-retryable |
 | **Atlan API 5xx / transient errors** | Server error, timeout, eventual-consistency lookup misses | FAILED immediately, except for the Business Term association step (Phase 7), which retries with exponential backoff before failing |
