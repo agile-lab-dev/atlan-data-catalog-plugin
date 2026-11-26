@@ -29,7 +29,8 @@ image:
 configOverride: ""
 
 # -- Name of a pre-existing Kubernetes Secret holding ATLAN_OAUTH_CLIENT_ID and
-# ATLAN_OAUTH_CLIENT_SECRET. Leave empty to skip mounting secrets (e.g. local
+# ATLAN_OAUTH_CLIENT_SECRET, and optional BUSINESS_CONCEPT_API_KEY for lookup only.
+# Leave empty to skip mounting secrets (e.g. local
 # smoke tests). The secret itself is never templated by this chart; create
 # it out of band (see helm/sample for an ExternalSecret example).
 secretName: ""
@@ -44,10 +45,10 @@ secretName: ""
 #     value: "10"
 extraEnvVars: []
 
-# -- readiness probe spec
+# -- readiness probe spec; use httpGet.path: /health and port: http
 readinessProbe: {}
 
-# -- liveness probe spec
+# -- liveness probe spec; use httpGet.path: /health and port: http
 livenessProbe: {}
 
 # -- security context spec
@@ -61,5 +62,3 @@ resources: {}
 
 # -- Allows you to specify common labels
 labels: {}
-
-

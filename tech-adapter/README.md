@@ -6,6 +6,7 @@ For the full setup guide (building, configuring, running, deploying) and project
 
 Additional references:
 
+- [Business concept APIs](../docs/business-concepts.md)
 - [High Level Design](../docs/HLD.md)
 - [Technical Details](../docs/technical-details.md)
 - [Required Atlan Permissions](../docs/required_atlan_permissions.md)

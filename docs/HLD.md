@@ -5,6 +5,7 @@ The source diagrams can be found and edited in the [accompanying draw.io file](d
 
 - [Overview](#overview)
 - [Technology Stack](#technology-stack)
+- [Business Concept APIs](#business-concept-apis)
 - [Provisioning](#provisioning)
   - [Provisioning Flow](#provisioning-flow)
 - [Unprovisioning](#unprovisioning)
@@ -22,7 +23,8 @@ The Data Catalog Plugin is invoked by an upstream service of the Witboost platfo
 
 You can learn more about how Data Catalog Plugins fit in the broader picture [here](https://docs.witboost.com/docs/p2_arch/p6_other_modules/p6_2_dataCatalog).
 
-The plugin exposes an API conforming to the [Witboost Data Catalog Plugin API](https://docs.witboost.com/docs/apis/extension-points/market-plane/data-catalog-plugin-api):
+The plugin implements the [Witboost Data Catalog Plugin API](https://docs.witboost.com/docs/apis/extension-points/market-plane/data-catalog-plugin-api)
+and exposes separate read-only business concept APIs:
 
 | Operation | Endpoint | Description |
 | --- | --- | --- |
@@ -30,6 +32,10 @@ The plugin exposes an API conforming to the [Witboost Data Catalog Plugin API](h
 | **provision** | `POST /v1/provision` | Publishes metadata to the data catalog |
 | **unprovision** | `POST /v1/unprovision` | Removes the metadata of a system or a single component from the data catalog |
 | **entity reference** | `GET /v1/entity/reference?componentId=...` | Returns the reference (id, links, etc) to the Data Catalog entity that refers to the provided Output Port |
+| **concept discovery** | `POST /v1/business-concepts` | Searches active terms and optionally categories, with glossary/name filters and pagination headers |
+| **selection validation** | `POST /v1/business-concepts/validate` | Checks active term GUIDs, optionally within one glossary |
+| **concept lookup** | `POST /v1/business-concepts/lookup` | Resolves complete Atlan concept URLs into labels and navigation links |
+| **health** | `GET /health` | Catalog-independent HTTP process health |
 
 Key differences from a Tech Adapter:
 
@@ -53,6 +59,36 @@ The plugin communicates exclusively with the **Atlan API** (authenticated via OA
 
 Key architectural invariant: **the plugin never modifies data platform resources**. It only reads the descriptor and writes metadata to Atlan.
 
+### Business Concept APIs
+
+The three synchronous, read-only APIs run independently of provisioning. Search
+returns active terms and optionally categories as a picker-compatible array with
+pagination headers. Validation checks selected term GUIDs and rejects categories.
+Both use the SDK client. Explicit pagination is recommended: a search without
+`offset` and `limit` collects all matching pages.
+
+Lookup receives complete Atlan URLs in `identifiers` and preserves them exactly
+as response IDs. It accepts `/assets/{guid}` and `/assets/{guid}/overview` only on
+the configured tenant, extracts the GUID and calls the authenticated Atlan API.
+It never fetches caller-supplied URLs. Witboost owns source selection, batching
+and retries; the adapter imposes no entry-count limit.
+
+A separate asynchronous httpx transport disables lookup retries, redirects and
+automatic token refresh. A default 4-second batch budget covers OAuth, queueing
+and body reads, with at most 10 simultaneous asset calls. Definitive catalog
+misses are distinct from access failures and timeouts:
+partial failures use item errors under HTTP 200; total unavailability uses 503.
+
+All three APIs use the configured OAuth service principal, not the calling user's
+identity or provisioning glossary mappings. Tenant settings and credentials are
+operator-owned. An optional adapter API key protects only lookup; deployment
+controls must restrict the whole service. No template, descriptor or provisioning
+mapping is changed. `GET /health` checks the HTTP process without contacting Atlan.
+
+See the [business concepts guide](business-concepts.md) for the public contract and
+[technical details](technical-details.md#external-business-concept-resolution)
+for implementation boundaries.
+
 ### Pre-requisites (Infrastructure)
 
 | Component | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -68,6 +104,7 @@ Key architectural invariant: **the plugin never modifies data platform resources
 - **Python ~3.11** — service runtime
 - **FastAPI** — HTTP framework, dependency injection, and automatic OpenAPI specification
 - **pyatlan SDK** — official Atlan API client
+- **httpx** — asynchronous, retry-free transport for URL lookup
 - **Poetry** — dependency management and packaging
 
 ### Internal Component Structure

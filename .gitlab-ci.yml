@@ -69,7 +69,8 @@ compliance:
   image: python:3.11
   before_script:
     - python --version
-    - pip install poetry liccheck
+    # liccheck still imports pkg_resources, removed in setuptools 81.
+    - pip install poetry liccheck "setuptools<81"
     - cd tech-adapter
     - poetry install
   script:

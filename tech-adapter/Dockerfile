@@ -42,12 +42,14 @@ COPY src/. .
 
 WORKDIR /app
 
-ENV PYTHONPATH=${PYTHONPATH}:${PWD}
+ENV PYTHONPATH=/app
 
-# Install Poetry and the packages specified in the toml.
-RUN pip install poetry
-RUN poetry config virtualenvs.create false
-RUN poetry install --no-root
+# Keep Poetry's dependencies separate from the application's locked packages.
+RUN python -m venv /opt/poetry && /opt/poetry/bin/pip install --no-cache-dir poetry
+RUN python -m venv /opt/venv
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+RUN /opt/poetry/bin/poetry install --no-root --no-interaction
 
 EXPOSE 5002
 

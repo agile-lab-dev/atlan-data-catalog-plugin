@@ -11,6 +11,7 @@ This repository is part of our [Starter Kit](https://github.com/agile-lab-dev/wi
 # Atlan Data Catalog Plugin
 
 - [Overview](#overview)
+- [Business concept APIs](docs/business-concepts.md)
 - [Building](#building)
 - [Configuring](#configuring)
 - [Running](#running)
@@ -18,10 +19,25 @@ This repository is part of our [Starter Kit](https://github.com/agile-lab-dev/wi
 - [Deploying](#deploying)
 - [API specification](docs/API.yaml)
 - [HLD](docs/HLD.md)
+- [Atlan permissions](docs/required_atlan_permissions.md)
 
 ## Overview
 
 This project implements a Witboost Data Catalog Plugin for [Atlan](https://atlan.com) using Python & FastAPI. On each provisioning event, it maps the Data Product descriptor into Atlan entities (DataProduct, Table/View, Column, Glossary Terms) and publishes them via the Atlan SDK.
+
+The plugin also exposes read-only business concept APIs, independently of provisioning:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/business-concepts/lookup` | Convert known Atlan concept URLs into labels and navigation links. |
+| `POST /v1/business-concepts` | Search terms and optionally categories, with glossary/name filters and pagination headers. |
+| `POST /v1/business-concepts/validate` | Check that selected term GUIDs are still available. |
+| `GET /health` | Check HTTP process health without contacting Atlan. |
+
+Start with the [business concepts guide](docs/business-concepts.md) for request
+examples, configuration, error handling and Witboost integration. Tenant settings
+and credentials belong to the adapter configuration, not to the request.
+These APIs use the OAuth service principal's visibility, not the end user's identity.
 
 ### What's a Data Catalog Plugin?
 
@@ -35,48 +51,9 @@ This microservice is written in Python 3.11, using FastAPI for the HTTP layer. P
 
 ## Building
 
-**Requirements:**
-
-- Python ~3.11 (this is a **strict** requirement as of now, due to uvloop 0.17.0)
-- Poetry
-
-If you don't have any instance of Python 3 installed, you can install Python 3.11 directly executing the following commands:
-
-```shell
-sudo apt update
-sudo apt install software-properties-common
-sudo add-apt-repository ppa:deadsnakes/ppa
-sudo apt update
-sudo apt install python3.11
-python3.11 --version
-which python3.11
-```
-
-If you do have Python 3 installed, but not version 3.11 required by this project, we recommend using _pyenv_ to manage python environments with different versions, as it is flexible and fully compatible with Poetry. You can install _pyenv_ following the guide [here](https://github.com/pyenv/pyenv?tab=readme-ov-file#installation). Then, to install and configure to use Python 3.11 on the project simply execute:
-
-```shell
-pyenv install 3.11
-cd tech-adapter
-pyenv local 3.11
-```
-
-**Installing**:
-
-To set up a Python environment we use [Poetry](https://python-poetry.org/docs/):
-
-```
-curl -sSL https://install.python-poetry.org | python3 -
-```
-
-Once Poetry is installed and in your `$PATH`, you can execute the following:
-
-```
-poetry --version
-```
-
-If you see something like `Poetry (version x.x.x)`, your installation is ready to use!
-
-Install the dependencies defined in `tech-adapter/pyproject.toml`:
+Install Python 3.11 and [Poetry](https://python-poetry.org/docs/#installation).
+The supported Python range is declared in `tech-adapter/pyproject.toml`.
+From the repository root:
 
 ```shell
 cd tech-adapter
@@ -84,51 +61,65 @@ poetry env use 3.11
 poetry install
 ```
 
-Note: All the following commands are to be run in the Poetry project directory with the virtualenv enabled. If you use _pyenv_ to manage multiple Python runtimes, make sure Poetry is using the right version. You can tell _pyenv_ to use the Python version available in the current shell. Check this Poetry docs page [here](https://python-poetry.org/docs/managing-environments/).
-
-**Type check:** is handled by mypy:
-
-```bash
-poetry run mypy src/
-```
-
-**Tests:** are handled by pytest:
+Run development commands from `tech-adapter/`. `poetry run` selects the project
+environment without requiring manual activation:
 
 ```bash
-poetry run pytest --cov=src/ tests/. --cov-report=xml
+poetry run ruff check .
+poetry run mypy .
+poetry run pytest --cov=src --cov-branch --cov-report=term-missing tests/
 ```
 
-**Artifacts & Docker image:** the project leverages Poetry for packaging. Build package with:
+The configured minimum coverage is 90%. The business concept tests cover HTTP
+contracts, provider mapping, authentication, ID correlation, timeouts and cancellation.
+They use test doubles rather than a live tenant. Validate real credentials,
+permissions and navigation links separately in your deployment.
+
+Build a wheel or container from the same directory:
 
 ```
 poetry build
-```
-
-The Docker image can be built with:
-
-```
-docker build .
+docker build -t atlan-data-catalog-plugin .
 ```
 
 More details can be found [here](tech-adapter/docs/docker.md).
 
-_Note:_ the version for the project is automatically computed using information gathered from Git, using branch name and tags. Unless you are on a release branch `1.2.x` or a tag `v1.2.3` it will end up being `0.0.0`. You can follow this branch/tag convention or update the version computation to match your preferred strategy.
-
-**CI/CD:** the pipeline is based on GitLab CI as that's what we use internally. It's configured by the `.gitlab-ci.yml` file in the root of the repository. You can use that as a starting point for your customizations.
+The included `.gitlab-ci.yml` targets GitLab and references shared CI jobs.
+For another environment, adapt those includes and image registries; the local
+commands above do not depend on them.
 
 ## Configuring
 
-Non-secret configuration is handled via a YAML file (`tech-adapter/config/application.yaml`, git-ignored). Copy `tech-adapter/config/application-sample.yaml` to `tech-adapter/config/application.yaml` and adjust it for your environment — it covers the Atlan `base_url`, the technology/environment → Connection `qualifiedName` mapping, the Witboost domain → Atlan DataDomain mapping, Custom Metadata and Glossary settings, and the unprovisioning strategy.
+Copy the example files from the repository root:
+
+```sh
+cp tech-adapter/config/application-sample.yaml tech-adapter/config/application.yaml
+cp tech-adapter/.env.example tech-adapter/.env
+```
+
+Set `base_url` in `application.yaml` to your tenant, for example
+`https://tenant.atlan.com`, and supply OAuth credentials in `.env` or the process
+environment. Both local configuration files are git-ignored.
+The YAML sample also covers connection/domain mappings, custom metadata,
+glossary management and the unprovisioning strategy.
 
 Secrets (Atlan OAuth credentials) must **never** be put in that file: provide them via environment variables or a local, git-ignored `.env` file in `tech-adapter/` (see `tech-adapter/.env.example`):
 
 | Environment Variable         | Description                                                                | Required |
 |-------------------------------|-----------------------------------------------------------------------------|----------|
+| `ATLAN_BASE_URL`              | Tenant URL; overrides the YAML `base_url`                                   | Yes, if absent from YAML |
 | `ATLAN_OAUTH_CLIENT_ID`       | Atlan OAuth client ID                                                       | Yes      |
 | `ATLAN_OAUTH_CLIENT_SECRET`   | Atlan OAuth client secret                                                   | Yes      |
 | `ATLAN_CONFIG_FILE`           | Path to the non-secret YAML config file                                     | No (defaults to `config/application.yaml`) |
+| `BUSINESS_CONCEPT_API_KEY`    | Optional secret protecting only concept lookup via `X-API-Key`               | No |
 
 Any field defined in `config/application.yaml` can also be overridden by its `ATLAN_<FIELD_NAME>` environment variable (e.g. `ATLAN_BASE_URL`), which always takes precedence over the file.
+
+Lookup timeout/concurrency settings use the separate `BUSINESS_CONCEPT_` prefix;
+see [configuration and access](docs/business-concepts.md#configuration-and-access).
+All catalog APIs require the appropriate [Atlan permissions](docs/required_atlan_permissions.md).
+Restrict service access at the network/gateway boundary: the optional lookup key
+does not protect the rest of the API.
 
 ## Running
 
@@ -136,15 +127,24 @@ To run the server locally, use:
 
 ```bash
 cd tech-adapter
-source $(poetry env info --path)/bin/activate # only needed if venv is not already enabled
-uvicorn src.main:app --host 127.0.0.1 --port 8091
+poetry run uvicorn src.main:app --host 127.0.0.1 --port 5002
 ```
 
-By default, the server binds to port 8091 on localhost. After it's up and running you can make provisioning requests to this address. You can also check the API documentation served [here](http://127.0.0.1:8091/docs).
+Check process health without depending on Atlan:
+
+```sh
+curl --fail-with-body http://127.0.0.1:5002/health
+```
+
+Interactive API documentation is available at <http://127.0.0.1:5002/docs>.
+`/health` does not validate catalog credentials or permissions.
 
 ## Deploying
 
-This microservice is meant to be deployed to a Kubernetes cluster with the included Helm chart and the scripts that can be found in the `helm` subdirectory. You can find more details [here](helm/README.md).
+Use the [Docker guide](tech-adapter/docs/docker.md) for container execution or the
+[Kubernetes deployment guide](docs/deployment.md) for Helm installation and the
+[chart reference](helm/README.md) for available values. Both use port 5002. Supply secrets at
+runtime, configure `/health` probes, and keep the service behind deployment access controls.
 
 ## License
 

@@ -1,0 +1,4 @@
+# Synthetic URL credentials in tests, removed in 9d624653.
+# Ignore only these historical findings; keep the rule and future scans enabled.
+0382b7436c4eb97cf60944b6b746f46f21c4ad20:tech-adapter/tests/test_business_concept_resolution.py:Password in URL:170
+0382b7436c4eb97cf60944b6b746f46f21c4ad20:tech-adapter/tests/test_business_concept_resolution.py:Password in URL:568

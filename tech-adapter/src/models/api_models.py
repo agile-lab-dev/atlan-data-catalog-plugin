@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum, StrEnum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel
 
 
 class Status(StrEnum):
@@ -169,3 +169,80 @@ class EntityReference(BaseModel):
         ...,
         description="Reference to the Data Catalog entity. Either an ID or a link to the entity in the Data Catalog.",  # noqa: E501
     )
+
+
+class BusinessConceptGlossary(BaseModel):
+    qualifiedName: str
+
+
+class BusinessConceptType(StrEnum):
+    TERM = "TERM"
+    CATEGORY = "CATEGORY"
+
+
+class BusinessConceptCategory(BaseModel):
+    id: str
+    name: str
+    qualifiedName: str
+
+
+class BusinessConcept(BaseModel):
+    id: str
+    type: BusinessConceptType
+    name: str
+    qualifiedName: str
+    description: str | None = None
+    glossary: BusinessConceptGlossary
+    url: str
+    categories: list[BusinessConceptCategory]
+
+
+class BusinessConceptPagination(BaseModel):
+    offset: int
+    limit: int
+    total: int = Field(ge=0, description="Total readable terms and categories matching the search filters.")
+    hasMore: bool
+    nextOffset: int | None
+
+
+class BusinessConceptPage(BaseModel):
+    items: list[BusinessConcept]
+    pagination: BusinessConceptPagination
+
+
+class BusinessConceptQuery(BaseModel):
+    glossaryQualifiedName: str | None = Field(None, min_length=1)
+
+
+class BusinessConceptSearchQuery(BusinessConceptQuery):
+    includeCategories: bool = False
+
+
+class BusinessConceptOption(BusinessConcept):
+    category: str = Field(..., description="Comma-separated names of the term's direct categories; empty if none.")
+
+
+class BusinessConceptOptions(RootModel[list[BusinessConceptOption]]):
+    root: list[BusinessConceptOption]
+
+
+class BusinessConceptSelection(BaseModel):
+    id: str = Field(min_length=1)
+    name: str | None = None
+
+
+class BusinessConceptValidationRequest(BaseModel):
+    selectedObjects: list[BusinessConceptSelection] = Field(min_length=1)
+    queryParameters: BusinessConceptQuery = Field(default_factory=BusinessConceptQuery)
+
+
+class BusinessConceptValidationResult(BaseModel):
+    valid: bool
+
+
+class BusinessConceptValidationErrorItem(BaseModel):
+    error: str
+
+
+class BusinessConceptValidationErrors(BaseModel):
+    errors: list[BusinessConceptValidationErrorItem]

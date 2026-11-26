@@ -1,35 +1,86 @@
 # Running with Docker
-You can use the below instructions if you want to run your app as a docker image.
-### Build Docker image
-```
+
+Run these commands from `tech-adapter/`, which is the Docker build context.
+
+## Build
+
+```sh
 docker build -t atlan-data-catalog-plugin .
 ```
-### Container execution
-At this point, we can run the `image` as a container via the `run` command and the name associated with the image during the build:
-```
-docker run -d --name atlan-data-catalog-plugin-container -p 5002:5002 atlan-data-catalog-plugin
-```
-#### OpenTelemetry activation
-To enable automatic instrumentation, you can pass the parameter `open_telemetry_activation` to the `entrypoint` of the container in this way:
-```
-docker run -d --name atlan-data-catalog-plugin-container -p 5002:5002 atlan-data-catalog-plugin open_telemetry_activation
+
+Poetry and the application use separate virtual environments inside the image.
+Local `.env` files, `config/application.yaml` and Python caches are excluded from
+the build context. Tenant configuration and secrets must be supplied at runtime.
+Rebuilding a tag does not update an existing container; recreate it separately
+with the intended environment, mounts and port bindings.
+
+## Configure and run
+
+Copy `.env.example` to a local, git-ignored `.env` file. Set:
+
+- `ATLAN_BASE_URL` to the tenant URL, for example `https://tenant.atlan.com`
+  (uncomment the example line).
+- `ATLAN_OAUTH_CLIENT_ID` and `ATLAN_OAUTH_CLIENT_SECRET` to the service credentials.
+- Optionally, `BUSINESS_CONCEPT_API_KEY` to protect concept lookup via `X-API-Key`.
+  This does not protect the rest of the API.
+
+Protect the file and do not commit real credentials. Avoid literal secrets in
+shell commands or Docker build arguments.
+
+```sh
+docker run --detach --name atlan-data-catalog-plugin \
+  --env-file .env \
+  --publish 127.0.0.1:5002:5002 \
+  atlan-data-catalog-plugin
 ```
 
-You need to set some `environment variables` while running the application with OpenTelemetry and send collected data to an `Observability backend`. Referring to [SignOz](./opentelemetry.md), you can do so with the following commands at the terminal:
-```
-# If you have your SigNoz IP Address, replace <IP of SigNoz> with your IP Address.
+Once the server has started, check it from the host:
 
-docker run -d --name atlan-data-catalog-plugin-container \
--e OTEL_METRICS_EXPORTER='none' \
--e OTEL_RESOURCE_ATTRIBUTES='service.name=AtlanDataCatalogPlugin' \
--e OTEL_EXPORTER_OTLP_ENDPOINT='http://<IP of SigNoz>:4317' \
--p 5002:5002 atlan-data-catalog-plugin open_telemetry_activation
+```sh
+curl --fail-with-body http://127.0.0.1:5002/health
 ```
-If you are running SigNoz in your local host then you can replace `<IP of SigNoz>` with `localhost` and the final command will look like below:
+
+This checks HTTP process health only; it does not contact Atlan or validate
+credentials. Interactive API documentation is at <http://127.0.0.1:5002/docs>.
+The port binding above accepts host-local traffic only. For other containers,
+use a shared Docker network and the container's service name, with appropriate
+network/gateway access controls.
+
+### Optional YAML configuration
+
+For provisioning mappings or other non-secret settings, prepare
+`config/application.yaml` from `config/application-sample.yaml` and mount it
+read-only. Use this alternative run command:
+
+```sh
+docker run --detach --name atlan-data-catalog-plugin \
+  --env-file .env \
+  --env ATLAN_CONFIG_FILE=/app/config/application.yaml \
+  --mount "type=bind,source=$(pwd)/config/application.yaml,target=/app/config/application.yaml,readonly" \
+  --publish 127.0.0.1:5002:5002 \
+  atlan-data-catalog-plugin
 ```
-docker run -d --name atlan-data-catalog-plugin-container \
--e OTEL_METRICS_EXPORTER='none' \
--e OTEL_RESOURCE_ATTRIBUTES='service.name=AtlanDataCatalogPlugin' \
--e OTEL_EXPORTER_OTLP_ENDPOINT='http:localhost:4317' \
--p 5002:5002 atlan-data-catalog-plugin open_telemetry_activation
+
+The source file must already exist. Environment variables override YAML values.
+Never put OAuth credentials or the lookup API key in the mounted YAML.
+
+## OpenTelemetry
+
+Pass `open_telemetry_activation` after the image name to enable automatic
+instrumentation. For a collector running on the Docker Desktop host:
+
+```sh
+docker run --detach --name atlan-data-catalog-plugin \
+  --env-file .env \
+  --env OTEL_METRICS_EXPORTER=none \
+  --env OTEL_RESOURCE_ATTRIBUTES=service.name=AtlanDataCatalogPlugin \
+  --env OTEL_EXPORTER_OTLP_PROTOCOL=grpc \
+  --env OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:4317 \
+  --publish 127.0.0.1:5002:5002 \
+  atlan-data-catalog-plugin open_telemetry_activation
 ```
+
+Replace the collector address for your deployment. `localhost` inside a container
+refers to that container, not the host. See [OpenTelemetry setup](opentelemetry.md)
+for instrumentation details and the [business concepts guide](../../docs/business-concepts.md)
+for catalog smoke calls and Witboost registration.
