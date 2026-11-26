@@ -6,10 +6,13 @@ info:
     that publishes Data Product metadata (DataProduct, Table/View, Column, Glossary Terms) into
     [Atlan](https://atlan.com) at the end of the provisioning phase.
 
-    It is not meant to be called directly by users: it is invoked by the Witboost Control Plane at the end
-    of the deploy flow, and receives the whole system descriptor already enriched with tech adapters' deploy info.
+    Witboost invokes the catalog lifecycle operations with a system descriptor enriched with
+    tech adapters' deploy info. The separate read-only business concept APIs support
+    concept discovery, selection validation, and external concept lookup independently
+    of provisioning.
 
-    See [technical-details.md](technical-details.md) and [HLD.md](HLD.md) for the full design.
+    See [business-concepts.md](business-concepts.md) for API usage and
+    [technical-details.md](technical-details.md) and [HLD.md](HLD.md) for the design.
   version: "{{version}}"
 servers:
   - url: http://atlan-data-catalog-plugin.{namespace}:{port}
@@ -248,7 +251,8 @@ paths:
     post:
       tags:
         - TechAdapter
-      summary: Validate a deployment request
+      summary: Asynchronous validation (not implemented)
+      description: This scaffold endpoint always returns HTTP 500 with "Response not yet implemented".
       operationId: asyncValidate
       requestBody:
         description: A deployment request descriptor wrapped as a string into a simple object
@@ -258,16 +262,10 @@ paths:
               $ref: '#/components/schemas/ValidationRequest'
         required: true
 
-      response_model:
-        content:
-          application/json:
-            schema:
-              type: string
-
       responses:
 
         202:
-          description: Returns the DAG id of the Provisioning Plan
+          description: Reserved by the scaffold; not returned by this implementation.
           content:
             application/json:
               schema:
@@ -288,7 +286,8 @@ paths:
     get:
       tags:
         - TechAdapter
-      summary: Get the status for a provisioning request
+      summary: Asynchronous validation status (not implemented)
+      description: This scaffold endpoint always returns HTTP 500 with "Response not yet implemented".
       operationId: getValidationStatus
       parameters:
         - name: token
@@ -320,7 +319,8 @@ paths:
     post:
       tags:
         - TechAdapter
-      summary: Deploy a data product or a single component starting from a provisioning descriptor
+      summary: Catalog a complete Data Product
+      description: Processes the full enriched Data Product descriptor synchronously; unsupported Output Port technologies are skipped.
       operationId: provision
       requestBody:
         description: Provisioning descriptor
@@ -337,7 +337,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProvisioningStatus"
         202:
-          description: If successful returns a provisioning deployment task token that can be used for polling the request status
+          description: Reserved by the scaffold; this implementation does not return a task token.
           content:
             application/json:
               schema:
@@ -358,7 +358,8 @@ paths:
     get:
       tags:
         - TechAdapter
-      summary: Get the status for a provisioning request
+      summary: Provisioning status (not implemented)
+      description: Provisioning is synchronous; this scaffold endpoint always returns HTTP 500 with "Response not yet implemented".
       operationId: getStatus
       parameters:
         - name: token
@@ -391,6 +392,7 @@ paths:
       tags:
         - TechAdapter
       summary: Validate a provisioning request
+      description: Descriptor parsing and validation failures return HTTP 200 with valid=false; malformed outer requests can return 422.
       operationId: validate
       requestBody:
         description: Provisioning descriptor to be validated
@@ -416,7 +418,12 @@ paths:
     post:
       tags:
         - TechAdapter
-      summary: Undeploy a data product or a single component given the provisioning descriptor relative to the latest complete provisioning request
+      summary: Remove catalog metadata for a complete Data Product
+      description: |
+        Processes all Output Ports in the enriched descriptor synchronously. When removeData
+        is true, purge overrides the configured unprovision strategy. The DataProduct
+        is skipped if already archived, even when purge is requested. Underlying platform
+        data is not deleted.
       operationId: unprovision
       requestBody:
         description: Provisioning descriptor
@@ -433,7 +440,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProvisioningStatus"
         202:
-          description: If successful returns a provisioning deployment task token that can be used for polling the request status
+          description: Reserved by the scaffold; this implementation does not return a task token.
           content:
             application/json:
               schema:
@@ -454,7 +461,8 @@ paths:
     post:
       tags:
         - TechAdapter
-      summary: Request the access to a tech adapter component
+      summary: Update access control (no-op)
+      description: Parses the request descriptor and returns COMPLETED without reconciling access grants.
       operationId: updateacl
       requestBody:
         description: An access request object. The provisoning info reported in `provisionInfo` refer to the latest complete provisioning workflow of the target component
@@ -471,7 +479,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProvisioningStatus"
         202:
-          description: If successful returns a provisioning deployment task token that can be used for polling the request status
+          description: Reserved by the scaffold; this implementation does not return a task token.
           content:
             application/json:
               schema:
@@ -656,7 +664,7 @@ components:
               type:
                 type: string
     BusinessConceptOption:
-      description: Glossary term with a flat category label.
+      description: Glossary term or category with a flat category label.
       allOf:
         - $ref: "#/components/schemas/BusinessConcept"
         - type: object
@@ -764,10 +772,10 @@ components:
     DescriptorKind:
       type: string
       description: >
-        Values:
-         * `DATAPRODUCT_DESCRIPTOR` - Complete descriptor of a data product. It is used in the data product level provisioning workflow.
-         * `COMPONENT_DESCRIPTOR` - Provisioning descriptor for a single data product component. Includes both the complete data product descriptor (`dataProduct` object field) and the id of the component to be provisioned (`componentIdToProvision` string field).
-         * `DATAPRODUCT_DESCRIPTOR_WITH_RESULTS` - This value is not currently used in the scope of a tech adapter.
+        `/v1/validate` expects `DATAPRODUCT_DESCRIPTOR`; `/v1/provision` and
+        `/v1/unprovision` expect `DATAPRODUCT_DESCRIPTOR_WITH_RESULTS`.
+        Both contain the complete Data Product descriptor at the top level.
+        `COMPONENT_DESCRIPTOR` is accepted by the outer model but rejected by these operations.
       enum:
         [
           DATAPRODUCT_DESCRIPTOR,
@@ -785,6 +793,10 @@ components:
         descriptor:
           type: string
           description: Descriptor specification in yaml format. Its structure changes according to `descriptorKind`.
+        removeData:
+          type: boolean
+          nullable: true
+          description: For unprovision, true selects catalog asset purge regardless of the configured strategy. Does not delete platform data.
     ProvisioningStatus:
       required:
         - status
@@ -826,7 +838,7 @@ components:
       properties:
         request:
           type: string
-          description: "Provisioning descriptor of type `COMPONENT_DESCRIPTOR` (see [DescriptorKind](#/components/schemas/DescriptorKind) schema) in JSON format. It had been used to provision the data product component"
+          description: Complete Data Product descriptor as a YAML or JSON string, used to parse the update ACL request.
         result:
           type: string
           description: "Result message (e.g. a provisiong error or a success message returned by the tech adapter in the [ProvisioningStatus](#/components/schemas/ProvisioningStatus))"

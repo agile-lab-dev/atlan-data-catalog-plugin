@@ -2,6 +2,9 @@
 
 This document provides the technical implementation details for the Atlan Data Catalog Plugin. It complements the [High Level Design](HLD.md) with API-level interactions, domain model, resolver design, entity mapping rules, and error codes.
 
+- [External Business Concept Resolution](#external-business-concept-resolution)
+- [Business Concept Discovery](#business-concept-discovery)
+  - [Term Search and Validation](#term-search-and-validation)
 - [Module Layout](#module-layout)
 - [Descriptor Model](#descriptor-model)
 - [Provisioning](#provisioning)
@@ -15,6 +18,7 @@ This document provides the technical implementation details for the Atlan Data C
   - [Phase 7: Associate Business Terms](#phase-7-associate-business-terms)
 - [Unprovisioning](#unprovisioning)
 - [Validation](#validation)
+- [Entity Reference](#entity-reference)
 - [Output Port Resolver Design](#output-port-resolver-design)
   - [Resolver Interface](#resolver-interface)
   - [Databricks Resolver](#databricks-resolver)
@@ -23,9 +27,6 @@ This document provides the technical implementation details for the Atlan Data C
 - [Entity Identity and qualifiedName](#entity-identity-and-qualifiedname)
 - [Entity Mapping Reference](#entity-mapping-reference)
 - [Business Terms](#business-terms)
-- [Business Concept Discovery](#business-concept-discovery)
-  - [Term Search and Validation](#term-search-and-validation)
-- [External Business Concept Resolution](#external-business-concept-resolution)
 - [Atlan Client Initialization](#atlan-client-initialization)
 - [Configuration](#configuration)
 - [Error Response Structure](#error-response-structure)
@@ -55,7 +56,7 @@ Active `AtlasGlossaryTerm` and `AtlasGlossaryCategory` assets resolve using
 GUID-not-found code `ATLAS-404-00-005`, deleted assets or known non-concept types
 establish a miss. Malformed identity/state/label, non-string types, access failures
 and transport failures remain unavailable. Empty string types currently follow the
-non-concept branch; see [known limitations](business-concepts.md#known-limitations).
+non-concept branch; see [results and correlation](business-concepts.md#results-and-correlation).
 
 A dedicated asynchronous httpx client obtains one OAuth token per batch from
 `POST /api/service/oauth-clients/token`, using `clientId` and `clientSecret`.
@@ -221,7 +222,12 @@ def parse_component(component_dict: dict) -> Component:
 
 ## Provisioning
 
-`POST /v1/provision` and `POST /v1/unprovision` receive the Data Product descriptor after every other Tech Adapter has provisioned, enriched with their results (`descriptorKind: DATAPRODUCT_DESCRIPTOR_WITH_RESULTS`): both the Data Product and each component carry an additional `info` field (`publicInfo`/`privateInfo`), plus `aclInfo` and `latestProvisioningOperation`. This plugin does not use that enrichment — it only reads the descriptor fields needed to catalog Output Ports in Atlan — but must accept the enriched `descriptorKind` and tolerate the extra fields (see §Descriptor Model above). All interactions with Atlan use the pyatlan SDK, authenticated via an OAuth 2.0 Client Credentials Grant scoped to an Atlan Persona. `POST /v1/provision` and `POST /v1/unprovision` execute synchronously: all phases run within the request and a successful response returns HTTP 200 with `ProvisioningStatus(status=COMPLETED, ...)`.
+`POST /v1/provision` and `POST /v1/unprovision` receive the Data Product descriptor after every other Tech Adapter has provisioned, enriched with their results (`descriptorKind: DATAPRODUCT_DESCRIPTOR_WITH_RESULTS`): both the Data Product and each component can carry an additional `info` field (`publicInfo`/`privateInfo`), plus `aclInfo` and `latestProvisioningOperation`. The plugin tolerates these extra fields and can use an Output Port's source URL to add a link in Atlan (see Phase 4). Lifecycle interactions with Atlan use the pyatlan SDK, authenticated via an OAuth 2.0 Client Credentials Grant scoped to an Atlan Persona. Both operations execute synchronously within the request; a successful response returns HTTP 200 with `ProvisioningStatus(status=COMPLETED, ...)`.
+
+The phases below group responsibilities rather than describing a strictly sequential
+pipeline. Metadata definitions and terms are ensured first; each supported Output Port
+is then resolved, upserted and associated with its terms. Finally, the DataProduct is
+upserted and its root-level terms are associated.
 
 ### Phase 0: Descriptor Parsing
 
@@ -233,8 +239,7 @@ def parse_component(component_dict: dict) -> Component:
 5. Parse each component via the kind discriminator (parse_component pattern)
 6. Extract Data Product metadata and OutputPort components from the validated model
 7. On a descriptorKind mismatch, YAML parse failure, or Pydantic validation failure ->
-   ValidationError(errors=["Unable to parse the descriptor.", "<exception message>"])
-   (or, for a descriptorKind mismatch, a message naming the expected/actual kind).
+   ValidationError with a diagnostic message; the exact text depends on the failure.
    There is no dedicated failure code for these cases (see §Validation).
 ```
 
@@ -266,21 +271,20 @@ Runs before Phase 3/4 create any carrier asset, since both the Custom Metadata s
 1. Ensure the "Witboost" Custom Metadata type exists in Atlan
    - If not found → create via CustomMetadataDef.create("Witboost") with all 9
      attributes (see Configuration → Custom Metadata for the full attribute list)
-   - Resolve each attribute's generated 22-character id by reading the typedef back
-     and matching on display name; cache the {display_name: attribute_id} mapping —
-     never hardcode ids, they are tenant-specific
+   - At write time, pyatlan's Custom Metadata cache resolves and caches attribute
+     ids by display name — never hardcode ids, they are tenant-specific
    - On Atlan API error -> SystemErr(error="CUSTOM_METADATA_DEF_FAILED")
 2. Extract every tagFQN referenced in the descriptor via `tags.tagFQN` and
-   `dataContract.schema.tags.tagFQN` (data product root, any component root, and
+   `dataContract.schema.tags.tagFQN` (data product root, Output Port root, and
    per column)
 3. For each tagFQN, ensure the corresponding Business Term exists in the configured
    glossary:
-   a. Search by qualifiedName in the configured glossary
+   a. Search by term name and configured glossary name
    b. If found → reuse (do not overwrite description)
    c. If not found → create in the configured glossary
    d. On glossary not found -> SystemErr(error="GLOSSARY_NOT_FOUND")
-4. Do NOT associate terms to assets/columns yet — assets do not exist until Phase 4;
-   association happens in Phase 7
+4. Associate terms after their target assets are created: Output Port and column
+   terms during the per-Output-Port loop, DataProduct terms after Phase 6
 ```
 
 ### Phase 3: Parent Hierarchy Upsert
@@ -353,8 +357,8 @@ DataProduct (see Phase 6).
 ### Phase 6: DataProduct Upsert & Linking
 
 ```text
-1. Resolve DataDomain qualifiedName from domain mapping configuration
-   - DataDomain qualifiedName = domain name (e.g., "finance")
+1. Resolve DataDomain qualifiedName using the configured qualifiedName or an
+   unambiguous display name; an unmapped domain falls back to the descriptor value
 2. Build the asset selection DSL via pyatlan SDK query-builder constructs (nested
    bool query) that matches the managed assets — never hand-craft the DSL JSON, and
    always rebuild it from scratch on every push, even if the DataProduct already
@@ -369,10 +373,8 @@ DataProduct (see Phase 6).
      distinct Atlan DataProducts instead of colliding on `name` (see below)
    - Look up an existing DataProduct by the computed qualifiedName first; if not found,
      fall back to a by-name search (using the versioned display name) scoped to the domain
-     (including archived assets) — Atlan does not honor the client-requested `qualifiedName`
-     when creating a DataProduct (it assigns its own server-generated identifier instead), so
-     this by-name fallback is the *normal* way an existing DataProduct is found again on every
-     subsequent provisioning call, not just an edge case
+     (including archived assets). The fallback is needed if Atlan assigns a
+     different qualifiedName from the one requested
    - Any non-DELETED match is reused regardless of whether it was found by qualifiedName or by
      name: since the display name already embeds the major version, a by-name match is
      guaranteed to be the same major version of this same Data Product (Atlan's own
@@ -383,30 +385,27 @@ DataProduct (see Phase 6).
    - If new: DataProduct.creator(name=slug, domain_qualified_name=domain_qn, asset_selection=search_request)
    - After creator: set name = versioned display name (e.g., "Risk Finance-v0") before save()
    - If existing: DataProduct.updater(qualified_name=existing_qn, name=versioned_display_name)
-   - DataProduct qualifiedName = "{domain_qn}/product/{slug}" (e.g., "finance/product/risk-finance-production-v0")
+   - Requested qualifiedName = "{domain_qn}/product/{slug}"; Atlan may assign a different one
 4. Set daap_output_port_guids with the GUIDs collected in Phase 4 — the DSL built in
    step 2 MUST match at least this same set of GUIDs; an output port GUID present
    here but not matched by the DSL will silently fail to render, with no error from
    Atlan
-5. Never set daap_input_port_guids — Atlan derives it automatically from other Data
+5. Also set output_ports to references to those GUIDs. Never set daap_input_port_guids — Atlan derives it automatically from other Data
    Products' output ports
-6. Apply Custom Metadata to the DataProduct: Data Product URN, Data Product Version,
-   Domain, Environment, Data Product Owner, Dev Group, Witboost Link, Last Synced At
-   (by attribute id, resolved in Phase 2)
-7. Reconcile ownership on EVERY upsert (create AND update, so an owner change
+6. Reconcile ownership on EVERY upsert (create AND update, so an owner change
    propagates on re-provisioning, not just at first creation) from
    `dataProduct.dataProductOwner` ONLY (the separate `ownerGroup` descriptor field
    is NOT used for Atlan ownership). Atlan's `owner_users`/`owner_groups` require
    its own internal `username`/group `name`, NOT an email address or display
    alias, so the parsed identity must be resolved against the Atlan user/group
    directory before being written:
-   - `user:<local>_<domain>` -> build an email as `<local>@<domain>` (strip
-     prefix, replace the LAST underscore with `@`), then look it up via
+   - `user:[<tenant>/]<local>_<domain>` -> strip the prefix and optional tenant,
+     build an email as `<local>@<domain>` by replacing the LAST underscore with `@`, then look it up via
      `client.user.get_by_emails(emails=[email])` (exact list match) and
      re-check the returned records' `email` for an exact match. Exactly one
      match -> owner_users={"<match.username>"}; zero or multiple matches (or
      any Atlan API failure) -> owner_users left unset, warning logged
-   - `group:<group>` -> the alias is looked up via
+   - `group:[<tenant>/]<group>` -> strip the prefix and optional tenant; the alias is looked up via
      `client.group.get_by_name(alias=<group>)` (a contains/`ilike` search) and
      re-checked against the returned records' `alias` for an exact match.
      Exactly one match -> owner_groups={"<match.name>"} (Atlan's internal group
@@ -417,15 +416,17 @@ DataProduct (see Phase 6).
      the `user:` case), with a warning logged
    - Provisioning is never aborted by a failed/ambiguous owner lookup — the
      DataProduct is still upserted with ownership left unset
-8. Set daap_criticality / daap_sensitivity from the optional descriptor fields
+7. Set daap_criticality / daap_sensitivity from the optional descriptor fields
    `criticality` / `sensitivity` (Atlan's native DataProduct "Criticality"/
    "Sensitivity" dropdowns, backed by pyatlan's `DataProduct` asset model
    and `DataProductCriticality`/`DataProductSensitivity` enums: Low/Medium/High
    and Public/Internal/Confidential respectively). Left unset when the
    descriptor omits them.
-9. save() the DataProduct
-10. On DataDomain not found -> SystemErr(error="DOMAIN_NOT_FOUND")
-11. On Atlan API error -> SystemErr(error="DATAPRODUCT_UPSERT_FAILED")
+8. save() the DataProduct, then apply Custom Metadata: Data Product URN, Data
+   Product Version, Domain, Environment, Data Product Owner, Dev Group, Witboost
+   Link and Last Synced At
+9. On DataDomain not found -> SystemErr(error="DOMAIN_NOT_FOUND")
+10. On DataProduct upsert error -> SystemErr(error="DATAPRODUCT_UPSERT_FAILED")
 ```
 
 ### Phase 7: Associate Business Terms
@@ -438,7 +439,8 @@ DataProduct created in Phase 6. Term references come from the Witboost
 ```text
 1. For each tagFQN extracted in Phase 2, resolve the corresponding Business Term
 2. Associate terms to assets and/or columns via Atlan assignedTerms
-   - Root-level / component-level tagFQN -> associate to the technical asset (Table/View)
+   - Data Product root-level tagFQN -> associate to the DataProduct
+   - Output Port root-level tagFQN -> associate to its technical asset (Table/View)
    - dataContract.schema-level tagFQN -> associate to the specific Column
 3. On association failure -> SystemErr(error="TERM_ASSOCIATION_FAILED")
 ```
@@ -451,18 +453,23 @@ DataProduct created in Phase 6. Term references come from the Witboost
 For each Output Port in the descriptor:
   1. Resolve the asset's qualifiedName (same logic as provisioning Phase 1)
   2. Search for asset by typeName + qualifiedName
-  3. If found: archive or delete asset + columns (based on unprovision strategy config)
+  3. If found: archive or purge asset + columns (using the effective strategy)
   4. If not found → skip (idempotent)
 
 After all Output Ports:
   5. Since every Output Port in the descriptor is (re-)processed on every call
      (this plugin re-derives the complete catalog state from the complete
      descriptor, it never accumulates partial state across scoped calls),
-     unprovisioning always tears down the entire DataProduct: archive or delete
-     it (based on unprovision strategy config), skipping only if it was never
-     created (e.g. every Output Port had an unsupported technology)
+     look up the entire DataProduct and archive or purge it using the same strategy;
+     skip it if absent or already archived
   6. Never delete: Connection, DataDomain, Business Terms
 ```
+
+The effective strategy is `purge` when the request sets `removeData: true`;
+otherwise it is the configured `unprovision.strategy` (default `archive`). An
+already archived DataProduct is skipped even when `purge` is requested. Domain
+resolution is still required even if no DataProduct exists. No underlying platform
+data is deleted by this plugin.
 
 ---
 
@@ -472,7 +479,7 @@ The `validate` operation (`POST /v1/validate`) performs descriptor-only checks b
 
 Output Ports whose `technology` has no registered resolver (see `SUPPORTED_TECHNOLOGIES`) are **skipped silently**: the Data Catalog Plugin is additive with respect to the deploy and must not fail validation for components it simply does not catalog yet. They are neither validated further (no metadata/schema checks) nor reported as an error.
 
-Descriptor parsing itself (invalid YAML, or a shape that does not fit the `DataProduct` Pydantic model) happens before validation runs, in `dependencies.py`, and is reported as a plain `ValidationError(errors=["Unable to parse the descriptor.", "<exception message>"])` — there is no dedicated failure code for it, unlike the checks below.
+Descriptor parsing itself (invalid YAML, or a shape that does not fit the `DataProduct` Pydantic model) happens before validation runs, in `dependencies.py`. `/v1/validate` wraps a parsing or descriptor-kind error in a `ValidationResult(valid=False, error=ValidationError(...))` with HTTP 200; there is no dedicated failure code for it, unlike the checks below. Malformed outer request bodies can instead be rejected by FastAPI with HTTP 422.
 
 | Check | Field | Failure Code |
 | --- | --- | --- |
@@ -575,24 +582,26 @@ The DataProduct itself (Phase 6) is not represented by a dedicated domain model:
 
 ## Entity Identity and qualifiedName
 
-All asset identity in Atlan is based on `typeName` + `qualifiedName`. The plugin **never stores or relies on Atlan GUIDs**.
+The plugin does not persist a local mapping of Atlan GUIDs. It uses `typeName` and
+`qualifiedName` to find assets and uses GUIDs returned by Atlan for operations such
+as linking assets, associating terms and building navigation links.
 
 | Entity | qualifiedName pattern | Source |
 | --- | --- | --- |
 | Connection | `default/<connectorType>/<epoch>` | Pre-provisioned |
-| DataDomain | `<domainName>` | Pre-provisioned |
+| DataDomain | Pre-provisioned qualified name, resolved from configuration or display name | Pre-provisioned |
 | Database | `<connectionQN>/<catalogName>` | Plugin (upsert) |
 | Schema | `<databaseQN>/<schemaName>` | Plugin (upsert) |
 | Table / View | `<schemaQN>/<objectName>` | Plugin (upsert or reuse) |
 | Column | `<tableQN>/<columnName>` | Plugin (upsert) |
-| DataProduct | `<domainQN>/product/<normalizedName>-<env>-v<major>` | Plugin (upsert via `DataProduct.creator()`) |
-| GlossaryTerm | `<glossaryQN>/<termName>` | Plugin (upsert or reuse) |
+| DataProduct | Requested: `<domainQN>/product/<normalizedName>-<env>-v<major>`; actual value may be assigned by Atlan | Plugin (upsert via `DataProduct.creator()`) |
+| GlossaryTerm | Assigned by Atlan; looked up by term and glossary names | Plugin (upsert or reuse) |
 
-**DataDomain qualifiedName**: For top-level domains, the `qualifiedName` equals the domain name (e.g., `finance`). This is the format generated by the pyatlan `DataDomain.creator()` method.
+**DataDomain qualifiedName**: The plugin resolves the configured value as a qualified name first, then as an unambiguous display name. It does not construct or create the domain.
 
-**DataProduct qualifiedName**: The plugin constructs a slug from the Witboost Data Product ID, environment, and major version: `{normalized_name}-{environment}-v{major_version}`. This slug is passed as `name` to `DataProduct.creator()`, producing a `qualifiedName` of `{domain_qn}/product/{slug}` (e.g., `finance/product/risk-finance-production-v0`). The display name is then overwritten to `{data_product.name}-v{major_version}` (e.g., `Risk Finance-v0`, see `compute_display_name()`) before saving. This isolates environments and minor/patch version updates on a shared Atlan tenant (same major version -> same `qualifiedName` -> update in place).
+**DataProduct qualifiedName**: The plugin constructs a slug from the Witboost Data Product ID, environment, and major version: `{normalized_name}-{environment}-v{major_version}`. It passes this slug to `DataProduct.creator()` and requests `{domain_qn}/product/{slug}` (e.g., `finance/product/risk-finance-production-v0`). The display name is then set to `{data_product.name}-v{major_version}` (e.g., `Risk Finance-v0`). Atlan may assign a different qualified name.
 
-**Major version coexistence**: Atlan enforces domain-scoped uniqueness on a DataProduct's `name` independently of its `qualifiedName`. Different major versions of the same Data Product already get a different `qualifiedName` (via `compute_slug()`); the `-v{major_version}` suffix on the display name (`compute_display_name()`) additionally keeps them from colliding on `name`, so multiple major versions can be provisioned and remain active side by side (e.g. `Risk Finance-v0` and `Risk Finance-v1` as two distinct DataProducts). Atlan does not honor the client-requested `qualifiedName` when creating a DataProduct — it assigns its own server-generated identifier instead — so on every subsequent provisioning call the direct qualifiedName lookup misses and the by-name fallback is what actually finds the existing DataProduct; this is expected and it is always reused (restored first if archived), since a match found by the versioned display name is guaranteed to be the same major version of this same Data Product.
+**Name-based fallback**: If the requested qualified name is not found, the plugin searches by versioned display name in the domain, including archived assets, and reuses the first match. Because the display name does not include environment or Data Product ID, this fallback can reuse a different DataProduct with the same name and major version. Environment isolation is therefore not guaranteed. Major versions use different display-name suffixes, but this alone does not establish identity across Data Products.
 
 **Connection qualifiedName**: Generated by Atlan as `default/{connector_type}/{epoch}` when the Connection is created. The epoch is unique per Connection. The plugin references pre-provisioned Connections by their actual `qualifiedName` from configuration.
 
@@ -602,8 +611,8 @@ All asset identity in Atlan is based on `typeName` + `qualifiedName`. The plugin
 
 | Witboost Concept | Atlan Technical Layer | Atlan Business Layer | Managed By |
 | --- | --- | --- | --- |
-| Domain | — | DataDomain (QN = domain name) | Pre-provisioned |
-| Data Product | — | DataProduct (QN = `{domain_qn}/product/{slug}`) | Plugin |
+| Domain | — | DataDomain (resolved from qualified name or display name) | Pre-provisioned |
+| Data Product | — | DataProduct (requested QN = `{domain_qn}/product/{slug}`; actual QN may differ) | Plugin |
 | Output Port | Table / View (resolved) | Linked via `daapOutputPortGuids` + asset selection DSL | Plugin |
 | Column | Column | — | Plugin |
 | Business Term | — | GlossaryTerm | Plugin (upsert/reuse) |
@@ -633,23 +642,24 @@ Business Graph (glossary)
 
 ### Term Identity
 
-Terms are identified by `qualifiedName` within their glossary, not by display name. The plugin searches by `qualifiedName` to ensure uniqueness.
+The plugin searches using the term name and configured glossary name via
+`client.find_term_by_name`. Atlan supplies the term's qualified name.
 
 ### Term Source
 
 Term references are `tagFQN` values found under `tags[].tagFQN` in the descriptor
-(data product root, component root, or per column via
+(data product root, Output Port root, or per column via
 `dataContract.schema[].tags[].tagFQN` — see
 [Phase 2: Prerequisite Metadata Definitions](#phase-2-prerequisite-metadata-definitions)
 for term creation and [Phase 7: Associate Business Terms](#phase-7-associate-business-terms)
 for association). These paths are hardcoded by the plugin and do not depend on Witboost's
 platform-wide business-concepts configuration. The `tagFQN` value becomes the term's
 display name / identity input (e.g. `Compensation`, `PII`) and is resolved to a
-`qualifiedName` within the configured glossary.
+term name within the configured glossary.
 
 ### Idempotent Upsert
 
-1. Search for term by `qualifiedName` in the target glossary
+1. Search for term by name in the target glossary
 2. If found → **reuse** without overwriting description
 3. If not found → **create** the term
 
@@ -662,13 +672,19 @@ Terms are **never deleted** during unprovisioning — they may be shared across 
 | Term → Asset | Atlan `assignedTerms` relationship on the asset |
 | Term → Column | Atlan `assignedTerms` relationship on the column |
 
+Associations are appended, not replaced: removing a tag from a later descriptor
+does not make this plugin remove an existing term association.
+
 `client.append_terms` resolves its target asset by GUID through a search-index query (Elasticsearch-backed), which is only eventually consistent: an asset created or updated earlier in the same provisioning request — most notably the DataProduct itself, just upserted in Phase 6 — can briefly return `ATLAN-PYTHON-404-001` ("Asset with GUID ... does not exist") even though the save already succeeded. `associate_business_terms()` (`term_association_service.py`) retries with exponential backoff on this specific `NotFoundError` (up to 10 attempts) to ride out that delay before giving up and raising `TERM_ASSOCIATION_FAILED`.
 
 ---
 
 ## Atlan Client Initialization
 
-`clients/atlan_client_factory.py` builds the process-wide `pyatlan` `AtlanClient` used by every service. There is no custom wrapper class around it: services call the `pyatlan` SDK directly (`client.save(...)`, `client.asset.find_...`, `client.custom_metadata_cache`, etc.).
+`clients/atlan_client_factory.py` builds the process-wide `pyatlan` `AtlanClient`
+used by lifecycle operations and concept search/validation. URL lookup uses the
+separate httpx transport described above. There is no custom wrapper around the
+SDK: services call it directly (`client.save(...)`, `client.custom_metadata_cache`, etc.).
 
 ```python
 def build_atlan_client(settings: AtlanSettings) -> AtlanClient:
@@ -681,12 +697,12 @@ def build_atlan_client(settings: AtlanSettings) -> AtlanClient:
 
 `get_atlan_settings()` and `get_atlan_client()` are cached (`functools.lru_cache`) so `AtlanSettings` is parsed and the `AtlanClient` is constructed only once per process; both are exposed as FastAPI dependencies used by the routes in `main.py`.
 
-Authentication uses an OAuth 2.0 Client Credentials Grant: the pyatlan SDK owns token exchange, caching, and 401-triggered refresh internally once `oauth_client_id`/`oauth_client_secret` are provided. Credentials are never logged.
+Authentication uses an OAuth 2.0 Client Credentials Grant: the pyatlan SDK owns token exchange, caching, and 401-triggered refresh internally once `oauth_client_id`/`oauth_client_secret` are provided. Do not include credentials in descriptors, whose bodies are logged.
 
 Responsibilities that might be expected from a dedicated "Atlan client service" — retrying transient Atlan failures, rate-limit handling, or a single upsert/search/archive/purge API — are **not** centralized in one place today:
 
 - Asset upsert/search/archive/purge is implemented directly in `services/asset_service.py` and `services/data_product_service.py` against the pyatlan SDK.
-- The Custom Metadata typedef (creation, attribute id resolution and caching) is implemented in `services/metadata_service.py`.
+- The Custom Metadata typedef is ensured in `services/metadata_service.py`; pyatlan resolves and caches attribute IDs during writes.
 - The only retry logic in the codebase is the fixed retry described in [Phase 7: Associate Business Terms](#phase-7-associate-business-terms) (`services/term_association_service.py`); it does not apply to any other Atlan API call, and the `retry` configuration key (see below) is currently unused.
 
 ---
@@ -754,7 +770,7 @@ Maps each Witboost domain name to the corresponding Atlan DataDomain. The plugin
 
 Each mapped value may be either the DataDomain's `qualifiedName` (e.g. `default/domain/2CZLqmfGjKmzHBYX0MwMn/super`) or its human-readable display **name** as shown in the Atlan UI (e.g. `Agile Lab`) — resolution tries the value as a `qualifiedName` first, falling back to a by-name search if that misses. The by-name fallback is a convenience for operators who only know the UI name; if more than one DataDomain shares that name (Atlan does not enforce domain name uniqueness), provisioning fails with `DOMAIN_NOT_FOUND` asking for the unambiguous `qualifiedName` to be configured instead.
 
-For top-level domains, the `qualifiedName` in Atlan equals the domain name (as generated by `DataDomain.creator()`). This mapping allows decoupling the Witboost domain name from the Atlan DataDomain name when they differ.
+This mapping allows decoupling the Witboost domain name from the Atlan DataDomain name or qualified name.
 
 **Fallback behavior**: if a Witboost domain is not present in the mapping, the plugin uses the domain name from the descriptor as-is (e.g., `domain: finance` → looked up as either the DataDomain QN or name `finance`). This avoids requiring explicit configuration when the names already match.
 
@@ -767,7 +783,7 @@ domain_mapping:
 
 ### `custom_metadata`
 
-Controls the Atlan Custom Metadata type used for Witboost traceability. When `auto-create` is `true`, the plugin creates the type and its 9 attributes at startup if they do not exist (see [Phase 2: Prerequisite Metadata Definitions](#phase-2-prerequisite-metadata-definitions)), scoped as follows:
+Controls the Atlan Custom Metadata type used for Witboost traceability. When `auto-create` is `true`, the plugin creates the type and its 9 attributes during provisioning if they do not exist (see [Phase 2: Prerequisite Metadata Definitions](#phase-2-prerequisite-metadata-definitions)), scoped as follows:
 
 | Attribute | Applies to | Notes |
 | --- | --- | --- |
@@ -852,28 +868,35 @@ retry:
 
 `oauth_client_id`/`oauth_client_secret` (the OAuth 2.0 Client Credentials Grant credentials used for all Atlan SDK operations) must be stored securely via `ATLAN_OAUTH_CLIENT_ID`/`ATLAN_OAUTH_CLIENT_SECRET`, provided by a Kubernetes Secret in a deployment (see §Configuration above) or a local `.env` file for development.
 
-Neither value is ever logged, even at DEBUG level, nor returned in provisioning results (`publicInfo` / `privateInfo`).
+The adapter does not intentionally include these credentials in provisioning results.
+Lifecycle request and response bodies are logged, so never place credentials in
+descriptors and restrict log access.
 
 ---
 
 ## Error Response Structure
 
-The FastAPI routes return Pydantic response models declared per-route; `check_response()` (`check_return_type.py`) looks up the returned model's type in that route's declared `responses` and picks the matching HTTP status code. The two models actually used for errors are simple, and neither carries structured `moreInfo`/`solutions`/`inputErrorField` fields — those richer shapes exist as separate, currently-unused Pydantic models (`RequestValidationError`, `ErrorMoreInfo`) in `models/api_models.py`, but no route ever constructs them today.
+The lifecycle routes return Pydantic response models declared per-route;
+`check_response()` (`check_return_type.py`) looks up the returned model's type in
+that route's declared `responses` and picks the matching HTTP status code.
+Lifecycle errors do not carry structured `moreInfo`/`solutions`/`inputErrorField`
+fields. The business concept APIs use different error shapes; see their
+[public guide](business-concepts.md).
 
 | Returned model | HTTP status | Meaning |
 | --- | --- | --- |
-| `ProvisioningStatus(status=COMPLETED, result="", info=Info(...))` | 200 | Successful synchronous `provision` / `unprovision` |
+| `ProvisioningStatus(status=COMPLETED, result=..., info=Info(...))` | 200 | Successful synchronous `provision` / `unprovision` |
 | `ValidationResult(valid=True, ...)` | 200 | Successful synchronous `validate` |
 | `EntityReference(reference=...)` | 200 | Successful `GET /v1/entity/reference` |
-| `ValidationError(errors=[...])` | 400 | Descriptor parsing or descriptor-kind mismatch (`/v1/validate`, `/v1/provision`, `/v1/unprovision`, `/v1/updateacl`) |
+| `ValidationError(errors=[...])` | 400 | Descriptor parsing or descriptor-kind mismatch (`/v1/provision`, `/v1/unprovision`, `/v1/updateacl`); `/v1/validate` wraps it in an HTTP 200 `ValidationResult(valid=False, error=...)` |
 | `SystemErr(error="<CODE>: <message>")` | 500 | Any phase failure during `provision`/`unprovision`, or a lookup failure on `/v1/entity/reference`. `<CODE>` is the failing operation's error `code` (see the Failure Matrix below); if the raised exception has no `code` attribute, `<CODE>` is `UNEXPECTED_ERROR` |
 
-**Successful provisioning / unprovisioning** (`ProvisioningStatus`):
+**Successful provisioning** (`ProvisioningStatus`, example without supported Output Ports):
 
 ```json
 {
   "status": "COMPLETED",
-  "result": "",
+  "result": "Data Product 'Example' provisioned successfully in Atlan",
   "info": {
     "publicInfo": {},
     "privateInfo": {}
@@ -886,8 +909,7 @@ The FastAPI routes return Pydantic response models declared per-route; `check_re
 ```json
 {
   "errors": [
-    "Unable to parse the descriptor.",
-    "1 validation error for DataProduct\nname\n  Field required [type=missing, ...]"
+    "Expecting a DATAPRODUCT_DESCRIPTOR_WITH_RESULTS but got a DATAPRODUCT_DESCRIPTOR instead; please check with the platform team."
   ]
 }
 ```
@@ -896,7 +918,7 @@ The FastAPI routes return Pydantic response models declared per-route; `check_re
 
 ```json
 {
-  "error": "DOMAIN_NOT_FOUND: No Atlan DataDomain found for 'finance' (qualifiedName or name lookup both missed)"
+  "error": "DOMAIN_NOT_FOUND: Atlan DataDomain 'finance' not found (tried both qualifiedName and name)"
 }
 ```
 
@@ -906,7 +928,7 @@ The FastAPI routes return Pydantic response models declared per-route; `check_re
 
 | # | Phase / Area | Failure | Code | Action |
 | --- | --- | --- | --- | --- |
-| 1 | Parsing (Phase 0) | Descriptor kind mismatch, invalid YAML, or Pydantic validation failure | *(none — plain `ValidationError` message, HTTP 400)* | Fix the descriptor's `descriptorKind`/YAML/shape and resubmit |
+| 1 | Parsing (Phase 0) | Descriptor kind mismatch, invalid YAML, or Pydantic validation failure | *(none — `ValidationError`; HTTP 400 for provision/unprovision, HTTP 200 inside `ValidationResult` for validate)* | Fix the descriptor's `descriptorKind`/YAML/shape and resubmit |
 | 2 | Validation (`/v1/validate` only) | Missing DP name | `VALIDATION_MISSING_DP_NAME` | Ensure `name` is present |
 | 3 | Validation (`/v1/validate` only) | Missing domain | `VALIDATION_MISSING_DOMAIN` | Ensure `domain` is present |
 | 4 | Validation (`/v1/validate` only) | No Output Ports | `VALIDATION_NO_OUTPUT_PORTS` | Add at least one `kind: outputport` component |

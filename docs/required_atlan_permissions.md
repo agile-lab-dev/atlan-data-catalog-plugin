@@ -14,9 +14,9 @@ permissions below must be granted to that service principal, scoped to:
 - the **glossaries** used for Business Terms;
 - the **domains** used for Data Products.
 
-Connections, glossaries and domains themselves are expected to already exist
-in Atlan (pre-provisioned by your team) — the data catalog plugin only reads them and
-manages the objects inside them.
+Connections and domains must already exist in Atlan. Glossaries can be
+pre-provisioned or created by the plugin when `glossary.create-if-missing` is
+enabled and the service principal has the required permission.
 
 ## Permissions to assign
 
@@ -40,10 +40,10 @@ or protect discovery and selection validation.
 |----|---|---|---|---|
 | 1  | Search and view assets, glossaries, terms, categories, domains and data products | **View/Read assets** | Connections, glossaries, domains in scope | Before creating or changing anything, the adapter always checks whether the item already exists |
 | 2  | Create and update databases, schemas, tables/views and columns | **Create assets**, **Update assets** | Connections in scope | Cataloging a data product creates/updates its metadata structure in Atlan |
-| 3  | Archive assets that are removed from a data product | **Delete assets** (archive) | Connections in scope | Columns/tables/data products removed from a component are archived so Atlan stays in sync |
-| 4  | Permanently remove a Data Product on de-provisioning (if hard-delete is configured) | **Purge assets** (permanent delete) | Domains in scope | When a data product is fully decommissioned, its Atlan Data Product asset can be permanently deleted instead of just archived |
+| 3  | Archive assets during reconciliation or de-provisioning | **Delete assets** (archive) | Connections and domains in scope | Removed columns and de-provisioned technical assets and DataProducts can be archived |
+| 4  | Permanently remove catalog assets on de-provisioning | **Purge assets** (permanent delete) | Connections and domains in scope | Purge can remove technical assets, columns and the DataProduct; `removeData: true` selects it for the request |
 | 5  | Restore a previously archived asset | **Restore assets** | Connections and domains in scope | Re-provisioning a component whose asset was archived restores it instead of duplicating it |
-| 6  | Create glossaries and business terms | **Create/manage glossaries and terms** | Glossaries in scope | The adapter creates one Business Term per data product/output port for documentation purposes |
+| 6  | Create glossaries and business terms | **Create/manage glossaries and terms** | Glossaries in scope | When needed, the adapter creates glossary terms referenced by descriptor tags and can create a missing glossary if configured |
 | 7  | Link business terms to data assets | **Update assets** (manage related terms) | Connections and glossaries in scope | Associates the created business term with the corresponding data asset |
 | 8  | Create a custom metadata structure to store Witboost-specific attributes | **Manage custom metadata (typedefs)** | Tenant-wide (admin-level capability, not connection-scoped) | The first time it runs, the adapter creates a small custom metadata structure to store Witboost identifiers (component id, domain, environment, etc.), if not already present |
 | 9  | Set custom metadata values on assets | **Update custom metadata** | Connections in scope | Writes the Witboost identifiers into the custom metadata fields on the assets it manages |
@@ -55,5 +55,5 @@ or protect discovery and selection validation.
 
 | # | What the data catalog plugin needs to do | Permission to grant | Scope | Why                                                                                           |
 |---|---|---|---|-----------------------------------------------------------------------------------------------|
-| 1 | Look up Atlan groups by name | **Read groups** | Tenant-wide (admin-level capability) | Needed to grant/revoke Data Product ownership to specific teams/groups                        |
-| 2 | Look up Atlan users by email | **Read users** | Tenant-wide (admin-level capability) | Needed to grant/revoke Data Product ownership to specific people |
+| 1 | Look up Atlan groups by name | **Read groups** | Tenant-wide (admin-level capability) | Resolves DataProduct group ownership during provisioning |
+| 2 | Look up Atlan users by email | **Read users** | Tenant-wide (admin-level capability) | Resolves DataProduct user ownership during provisioning |
