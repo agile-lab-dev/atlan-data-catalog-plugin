@@ -23,6 +23,9 @@ This document provides the technical implementation details for the Atlan Data C
 - [Entity Identity and qualifiedName](#entity-identity-and-qualifiedname)
 - [Entity Mapping Reference](#entity-mapping-reference)
 - [Business Terms](#business-terms)
+- [Business Concept Discovery](#business-concept-discovery)
+  - [Term Search and Validation](#term-search-and-validation)
+- [External Business Concept Resolution](#external-business-concept-resolution)
 - [Atlan Client Initialization](#atlan-client-initialization)
 - [Configuration](#configuration)
 - [Error Response Structure](#error-response-structure)
@@ -30,11 +33,93 @@ This document provides the technical implementation details for the Atlan Data C
 
 ---
 
+## External Business Concept Resolution
+
+`POST /v1/business-concepts/lookup` accepts complete Atlan URLs in `identifiers`.
+See the [business concepts guide](business-concepts.md) for examples, settings,
+HTTP results and Witboost registration.
+
+The implementation is split between `business_concept_routes.py` (safe HTTP error
+boundary and optional API-key authentication), `business_concept_resolution.py`
+(strict request/result models and response correlation), and
+`business_concept_resolution_service.py` (URL validation, OAuth and asset lookup).
+
+URL validation precedes authentication and accepts only the configured Atlan
+origin/base path. The service extracts and percent-decodes the GUID, then safely
+encodes it for `GET /api/meta/entity/guid/{guid}`. It never fetches caller URLs or
+searches generic `SOURCE_URL` metadata. Original identifiers are preserved exactly
+and checked for missing, duplicate or unexpected response items.
+
+Active `AtlasGlossaryTerm` and `AtlasGlossaryCategory` assets resolve using
+`attributes.name` and a derived `/assets/{guid}/overview` link. Only the Atlan
+GUID-not-found code `ATLAS-404-00-005`, deleted assets or known non-concept types
+establish a miss. Malformed identity/state/label, non-string types, access failures
+and transport failures remain unavailable. Empty string types currently follow the
+non-concept branch; see [known limitations](business-concepts.md#known-limitations).
+
+A dedicated asynchronous httpx client obtains one OAuth token per batch from
+`POST /api/service/oauth-clients/token`, using `clientId` and `clientSecret`.
+Retries, redirects and automatic token refresh are disabled. The total deadline
+covers OAuth, queueing and body reads; concurrency is bounded and cancellation
+closes in-flight requests. This transport is deliberately separate from the SDK
+client used by provisioning, search and validation.
+
+Tests in `test_business_concept_resolution.py` cover URL boundaries, exact
+correlation, batches above 100, mixed failures, authentication, deadlines,
+cancellation, resource cleanup and redacted errors. Tenant permissions and real
+navigation links still need deployment smoke checks.
+
+## Business Concept Discovery
+
+`POST /v1/business-concepts` is implemented in `business_concept_service.py`.
+The [public guide](business-concepts.md#search-concepts-for-a-picker) describes the
+bare-array response, category fields, pagination headers and access scope.
+
+The service uses `FluentSearch` and `client.asset.search()` against Atlan's
+`POST /api/meta/search/indexsearch`, filtering active `AtlasGlossaryTerm` and
+`AtlasGlossaryCategory` assets in a single query when `includeCategories` is true;
+otherwise only terms are searched.
+When present, `glossaryQualifiedName` adds an `AtlasGlossaryTerm.ANCHOR` condition.
+The same anchor field also filters categories. `anchor`, `description`, and term
+`categories` are requested explicitly, with `name` and `qualifiedName` requested on
+related assets. No per-term/per-category detail lookups or write operations are performed.
+
+Missing required term/category identities or category-reference fields are
+explicit mapping errors, not silently omitted associations.
+
+With explicit pagination, only `results.current_page()` is mapped. Without either
+pagination parameter, the SDK iterator deliberately collects all pages.
+`track_total_hits=True` makes `results.count` an accurate total for the search.
+This count becomes `X-Total-Count`; totals and page sizes apply to the combined
+term/category list. `X-Has-More` compares the total with offset plus returned count;
+`X-Next-Offset` is that sum when another page exists.
+Sorting is creation time ascending, then GUID ascending. Timestamp-first ordering
+also avoids pyatlan switching sort order when its large-result threshold is crossed.
+
+Provider/mapping failures return a sanitized
+`SystemErr(error="BUSINESS_CONCEPT_LOOKUP_FAILED: ...")`, never an empty success.
+The adapter adds no numeric paging maximum; provider limits still apply.
+Tests in `test_business_concept_service.py` and `test_business_concept_endpoint.py`
+cover query construction, SDK serialization, mapping, totals and HTTP headers.
+
+### Term Search and Validation
+
+`POST /v1/business-concepts/validate` shares the SDK search service but checks
+active terms only. It makes one GUID-filtered query sized to the distinct
+selection IDs, optionally restricted to a glossary. Before marking absent terms
+invalid, it checks response identities, duplicate IDs and total/count completeness.
+Incomplete or inconsistent results are provider failures, not invalid selections.
+
+See [selection validation](business-concepts.md#validate-selected-terms) for the
+request and HTTP result shapes. Availability checks do not change the descriptor
+`tagFQN` interpretation used by provisioning.
+
 ## Module Layout
 
 ```text
 src/
   main.py                        # FastAPI routes, request-logging middleware
+  business_concept_routes.py     # URL lookup route, safe error boundary, optional API key
   app_config.py                  # FastAPI app instance (title, description, version)
   check_return_type.py           # Maps a returned Pydantic model to its HTTP status code
   dependencies.py                # FastAPI dependencies that unpack/parse each request's descriptor
@@ -42,6 +127,7 @@ src/
     atlan_client_factory.py      # AtlanSettings/AtlanClient dependency providers (cached)
   models/
     api_models.py                # API contracts: ProvisioningRequest, ProvisioningStatus, ValidationResult, ValidationError, SystemErr, Info, DescriptorKind, EntityReference, ...
+    business_concept_resolution.py # Strict lookup request/results and ID correlation
     data_product_descriptor.py   # Pydantic descriptor models (DataProduct, Component, OutputPort, DataContract, Column, ...) and the component discriminator
     catalog_asset.py             # Internal, technology-agnostic asset descriptors produced by resolvers (AssetIdentity, CatalogAssetDescriptor, CatalogColumnDescriptor)
     constants.py                 # Supported technologies, required descriptor fields, Custom Metadata attribute names
@@ -56,17 +142,20 @@ src/
     glossary_service.py          # Glossary/Business Term resolution and idempotent upsert
     term_association_service.py # Associates Business Terms to assets/columns
     entity_reference_service.py  # Looks up the Atlan entity for `/v1/entity/reference`
+    business_concept_service.py  # SDK concept search, category mapping and term validation
+    business_concept_resolution_service.py # URL validation and bounded asynchronous GUID lookups
   resolvers/
     base.py                      # OutputPortResolver interface, ResolverContext, resolver error types
     registry.py                  # OutputPortResolverRegistry: technology -> resolver + Connection resolution
     databricks.py                # DatabricksOutputPortResolver
   settings/
     atlan_settings.py            # AtlanSettings via pydantic-settings
+    business_concept_settings.py # Lookup API key, timeouts and concurrency
   utility/
     parsing_pydantic_models.py   # yaml.safe_load() + Pydantic model parsing helpers
 ```
 
-- `main.py` hosts the FastAPI routes `POST /v1/validate`, `POST /v1/provision`, `GET /v1/provision/{token}/status`, `POST /v1/unprovision`, `POST /v1/updateacl`, `GET /v1/entity/reference`, plus the scaffold-only `POST /v2/validate` and `GET /v2/validate/{token}/status`. There is no dedicated health-check route: the sample Helm deployment points its readiness/liveness probes at FastAPI's built-in `/docs` page instead (see `helm/values-filled.yaml`).
+- `main.py` hosts the FastAPI routes `POST /v1/validate`, `POST /v1/provision`, `GET /v1/provision/{token}/status`, `POST /v1/unprovision`, `POST /v1/updateacl`, `GET /v1/entity/reference`, `POST /v1/business-concepts`, `POST /v1/business-concepts/validate`, plus the scaffold-only `POST /v2/validate` and `GET /v2/validate/{token}/status`. It includes `business_concept_routes.py` for `POST /v1/business-concepts/lookup`. `GET /health` is a catalog-independent probe.
 - `GET /v1/provision/{token}/status`, `POST /v2/validate`, and `GET /v2/validate/{token}/status` are unused scaffold endpoints left over from the Tech Adapter template: they always return `SystemErr(error="Response not yet implemented")`. They exist to match the standard Tech Adapter API surface but this plugin never needs them, since `/v1/provision` and `/v1/unprovision` complete synchronously (see below).
 - `POST /v1/updateacl` always returns `ProvisioningStatus(status=COMPLETED)` with an explanatory message: this plugin does not manage access to the underlying data platform, only Atlan cataloging, so there is nothing for it to reconcile.
 - `dependencies.py` provides the FastAPI dependencies that parse and validate each incoming request's descriptor; `clients/atlan_client_factory.py` provides the cached `AtlanSettings`/`AtlanClient` dependencies.
@@ -81,7 +170,8 @@ src/
 | Python ~3.11 | Service runtime |
 | FastAPI (`fastapi[all]`) | HTTP framework, dependency injection, OpenAPI generation |
 | Pydantic v2 + pydantic-settings | Request/response models, descriptor parsing, configuration loading |
-| pyatlan SDK | All Atlan API interactions |
+| pyatlan SDK | Provisioning, unprovisioning, entity references, concept search and selection validation |
+| httpx | Asynchronous OAuth and GUID lookup without automatic retries or redirects |
 | tenacity | Retry with exponential backoff (used only in `term_association_service.py`, see [Phase 7](#phase-7-associate-business-terms)) |
 | loguru | Structured logging with request correlation UUIDs |
 | uvicorn | ASGI server |

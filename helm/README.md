@@ -21,10 +21,10 @@ Atlan Data Catalog Plugin
 | image.registry | string | `"registry.gitlab.com/agilefactory/witboost.mesh/provisioning/witboost.mesh.provisioning.datacatalogplugin/witboost.mesh.provisioning.datacatalogplugin.atlan"` | Image repository |
 | image.tag | string | `"latest"` | Image tag |
 | labels | object | `{}` | Allows you to specify common labels |
-| livenessProbe | object | `{}` | liveness probe spec |
-| readinessProbe | object | `{}` | readiness probe spec |
+| livenessProbe | object | `{}` | liveness probe spec; use httpGet.path: /health and port: http |
+| readinessProbe | object | `{}` | readiness probe spec; use httpGet.path: /health and port: http |
 | resources | object | `{}` | resources spec |
-| secretName | string | `""` | Name of a pre-existing Kubernetes Secret holding ATLAN_OAUTH_CLIENT_ID and ATLAN_OAUTH_CLIENT_SECRET. Leave empty to skip mounting secrets (e.g. local smoke tests). The secret itself is never templated by this chart; create it out of band (see helm/sample for an ExternalSecret example). |
+| secretName | string | `""` | Name of a pre-existing Kubernetes Secret holding ATLAN_OAUTH_CLIENT_ID and ATLAN_OAUTH_CLIENT_SECRET, and optional BUSINESS_CONCEPT_API_KEY for lookup only. Leave empty to skip mounting secrets (e.g. local smoke tests). The secret itself is never templated by this chart; create it out of band (see helm/sample for an ExternalSecret example). |
 | securityContext | object | `{"allowPrivilegeEscalation":false,"runAsNonRoot":true,"runAsUser":1001}` | security context spec |
 
 ----------------------------------------------

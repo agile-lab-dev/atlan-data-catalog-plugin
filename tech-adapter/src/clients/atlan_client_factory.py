@@ -21,7 +21,7 @@ def build_atlan_client(settings: AtlanSettings) -> AtlanClient:
     """
     Builds an `AtlanClient` authenticated via OAuth 2.0 Client Credentials Grant.
 
-    The SDK (pyatlan>=8.4.4, pinned to 11.0.0 here) owns the token exchange,
+    The SDK (pyatlan>=8.4.4, pinned to 11.7.0 here) owns the token exchange,
     caching, and 401-triggered refresh internally whenever `oauth_client_id` /
     `oauth_client_secret` are provided.
     """  # noqa: E501

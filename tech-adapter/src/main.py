@@ -10,6 +10,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import Response
 
 from src.app_config import app
+from src.business_concept_routes import router as business_concept_router
 from src.check_return_type import check_response
 from src.clients.atlan_client_factory import get_atlan_client, get_atlan_settings
 from src.dependencies import (
@@ -19,6 +20,13 @@ from src.dependencies import (
     UnpackedValidationRequestDep,
 )
 from src.models.api_models import (
+    BusinessConceptOption,
+    BusinessConceptOptions,
+    BusinessConceptPage,
+    BusinessConceptSearchQuery,
+    BusinessConceptValidationErrors,
+    BusinessConceptValidationRequest,
+    BusinessConceptValidationResult,
     EntityReference,
     ProvisioningStatus,
     Status1,
@@ -28,6 +36,7 @@ from src.models.api_models import (
     ValidationResult,
     ValidationStatus,
 )
+from src.services.business_concept_service import list_business_concepts, validate_business_concepts
 from src.services.entity_reference_service import get_entity_reference
 from src.services.provision_service import provision_data_product
 from src.services.unprovision_service import unprovision_data_product
@@ -36,6 +45,101 @@ from src.settings.atlan_settings import AtlanSettings
 
 AtlanClientDep = Annotated[AtlanClient, Depends(get_atlan_client)]
 AtlanSettingsDep = Annotated[AtlanSettings, Depends(get_atlan_settings)]
+
+app.include_router(business_concept_router)
+
+
+@app.get("/health", tags=["Health"])
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post(
+    "/v1/business-concepts",
+    operation_id="searchBusinessConceptOptions",
+    response_model=None,
+    responses={
+        "200": {
+            "model": BusinessConceptOptions,
+            "headers": {
+                "X-Total-Count": {"schema": {"type": "integer"}},
+                "X-Offset": {"schema": {"type": "integer"}},
+                "X-Limit": {"schema": {"type": "integer"}},
+                "X-Has-More": {"schema": {"type": "boolean"}},
+                "X-Next-Offset": {
+                    "description": "Absent on the last page.",
+                    "schema": {"type": "integer"},
+                },
+            },
+        },
+        "500": {"model": SystemErr},
+    },
+    tags=["DataCatalogPlugin"],
+)
+def search_business_concept_options(
+    body: BusinessConceptSearchQuery,
+    client: AtlanClientDep,
+    settings: AtlanSettingsDep,
+    offset: Annotated[int | None, Query(ge=0, description="Optional starting offset; enables pagination")] = None,
+    limit: Annotated[int | None, Query(ge=1, description="Optional page size; enables pagination")] = None,
+    name_prefix: Annotated[
+        str | None, Query(alias="filter", min_length=1, description="Case-insensitive name prefix")
+    ] = None,
+) -> Response:
+    """Search active terms and optionally categories; return an array with pagination headers."""
+    result = list_business_concepts(
+        client,
+        settings,
+        body.glossaryQualifiedName,
+        offset,
+        limit,
+        name_prefix,
+        terms_only=not body.includeCategories,
+    )
+    if isinstance(result, BusinessConceptPage):
+        response = check_response(
+            BusinessConceptOptions(
+                [
+                    BusinessConceptOption(
+                        **item.model_dump(), category=", ".join(category.name for category in item.categories)
+                    )
+                    for item in result.items
+                ]
+            )
+        )
+        pagination = result.pagination
+        response.headers.update(
+            {
+                "X-Total-Count": str(pagination.total),
+                "X-Offset": str(pagination.offset),
+                "X-Limit": str(pagination.limit),
+                "X-Has-More": str(pagination.hasMore).lower(),
+            }
+        )
+        if offset is None and limit is None:
+            del response.headers["X-Limit"]
+        if pagination.nextOffset is not None:
+            response.headers["X-Next-Offset"] = str(pagination.nextOffset)
+        return response
+    return check_response(result)
+
+
+@app.post(
+    "/v1/business-concepts/validate",
+    operation_id="validateBusinessConceptOptions",
+    response_model=None,
+    responses={
+        "200": {"model": BusinessConceptValidationResult},
+        "400": {"model": BusinessConceptValidationErrors},
+        "500": {"model": SystemErr},
+    },
+    tags=["DataCatalogPlugin"],
+)
+def validate_business_concept_options(body: BusinessConceptValidationRequest, client: AtlanClientDep) -> Response:
+    """Check that the given terms are active and, if requested, in the given glossary."""
+    return check_response(
+        validate_business_concepts(client, body.queryParameters.glossaryQualifiedName, body.selectedObjects)
+    )
 
 
 def log_info(req_body, res_code, res_body):
@@ -46,6 +150,9 @@ def log_info(req_body, res_code, res_body):
 
 @app.middleware("http")
 async def log_request_response_middleware(request: Request, call_next):
+    path = request.url.path.rstrip("/")
+    if path == "/v1/business-concepts" or path.startswith("/v1/business-concepts/"):
+        return await call_next(request)
     req_body = await request.body()
     response = await call_next(request)
     chunks = []

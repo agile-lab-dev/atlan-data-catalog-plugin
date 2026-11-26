@@ -20,9 +20,25 @@ manages the objects inside them.
 
 ## Permissions to assign
 
+The [business concept APIs](business-concepts.md) (`POST /v1/business-concepts`,
+`POST /v1/business-concepts/validate` and `POST /v1/business-concepts/lookup`)
+require only **View/Read assets** on the glossaries
+to expose (row 1 below), using the existing OAuth service principal. No term
+creation, update, or custom-metadata permissions are needed for this read path.
+Without `glossaryQualifiedName`, all active terms (and, with `includeCategories: true`,
+categories) readable by that principal are
+eligible, regardless of the plugin's glossary mappings. The endpoint does not
+impersonate the calling user; restrict access to the plugin accordingly.
+
+Lookup also requires access to `GET /api/meta/entity/guid/{guid}` for terms
+and categories and the existing OAuth token endpoint. Catalog access failures
+produce explicit unavailability, never a definitive miss. The optional lookup
+API key is a separate adapter credential: it does not grant catalog permissions
+or protect discovery and selection validation.
+
 | #  | What the data catalog plugin needs to do | Permission to grant | Scope | Why |
 |----|---|---|---|---|
-| 1  | Search and view assets, glossaries, terms, domains and data products | **View/Read assets** | Connections, glossaries, domains in scope | Before creating or changing anything, the adapter always checks whether the item already exists |
+| 1  | Search and view assets, glossaries, terms, categories, domains and data products | **View/Read assets** | Connections, glossaries, domains in scope | Before creating or changing anything, the adapter always checks whether the item already exists |
 | 2  | Create and update databases, schemas, tables/views and columns | **Create assets**, **Update assets** | Connections in scope | Cataloging a data product creates/updates its metadata structure in Atlan |
 | 3  | Archive assets that are removed from a data product | **Delete assets** (archive) | Connections in scope | Columns/tables/data products removed from a component are archived so Atlan stays in sync |
 | 4  | Permanently remove a Data Product on de-provisioning (if hard-delete is configured) | **Purge assets** (permanent delete) | Domains in scope | When a data product is fully decommissioned, its Atlan Data Product asset can be permanently deleted instead of just archived |

@@ -23,6 +23,198 @@ tags:
   - name: DataCatalogPlugin
     description: Operations specific to Data Catalog Plugins
 paths:
+  /health:
+    get:
+      summary: Catalog-independent process health
+      responses:
+        200:
+          description: The HTTP application is running. Does not contact Atlan.
+  /v1/business-concepts/lookup:
+    post:
+      tags: [DataCatalogPlugin]
+      operationId: resolveExternalBusinessConcepts
+      summary: Look up Atlan concept URLs as labels and navigation URLs
+      description: |
+        Read-only, repeatable lookup. Send complete Atlan URLs in identifiers.
+        Support /assets/{guid} and /assets/{guid}/overview on the configured tenant.
+        Return exactly one item per distinct original URL, preserved exactly in id.
+        No adapter-side entry limit is enforced; Witboost owns batch sizing.
+        The caller does not remove IRI prefixes. The adapter extracts GUIDs internally
+        and queries the configured Atlan API, never the input URL. URL query/fragment
+        components do not affect lookup identity; invalid or untrusted URLs reject
+        the entire request with 400 before catalog calls. The caller owns retries.
+        Only definitive misses return not_found. Partial upstream failures use item errors;
+        complete upstream failure uses 503. Atlan names map to label, and navigation URLs
+        point to the tenant asset overview. No catalog-specific fields are forwarded.
+      security:
+        - adapterApiKey: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LookupRequest"
+      responses:
+        200:
+          description: Exactly one result per distinct requested ID, including misses and partial errors.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveResponse"
+        400:
+          description: Invalid JSON, request shape, URL, tenant or empty batch.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+        401:
+          description: Missing or invalid X-API-Key when deployment authentication is enabled.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+        403:
+          description: Authenticated caller is not allowed to perform the lookup.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+        429:
+          description: Temporary adapter rate limit.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+        500:
+          description: Unexpected adapter failure, with sanitized diagnostics.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+        503:
+          description: The entire upstream lookup is unavailable, including catalog access failures.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RequestError"}
+  /v1/business-concepts:
+    post:
+      tags: [DataCatalogPlugin]
+      summary: Search active glossary terms and optionally categories
+      description: |
+        Searches active Atlan glossary terms and optionally standalone categories, with
+        the optional glossary filter in the body. `filter` keeps concepts whose name starts
+        with the given text (case-insensitive). Ordered by creation time then GUID.
+        Set includeCategories=true in the body to include categories, even without terms.
+        Pagination metadata is returned in response headers, not a JSON envelope.
+        Supplying offset or limit enables pagination; an omitted counterpart uses
+        the SDK default (offset 0, size 300). Without either, all matching pages
+        are collected and X-Limit is omitted. No adapter-specific maximum is imposed.
+        Returns a bare array; request and response shapes match the Witboost Custom URL
+        Picker retrieval API.
+      operationId: searchBusinessConceptOptions
+      parameters:
+        - name: offset
+          in: query
+          description: Number of items to skip (Atlan dsl.from).
+          schema:
+            type: integer
+            minimum: 0
+        - name: limit
+          in: query
+          description: Page size (Atlan dsl.size).
+          schema:
+            type: integer
+            minimum: 1
+        - name: filter
+          in: query
+          required: false
+          description: Case-insensitive concept name prefix.
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BusinessConceptSearchQuery"
+      responses:
+        200:
+          description: Matching concepts, paginated only when offset or limit is supplied; an empty search or page past the end returns an empty array.
+          headers:
+            X-Total-Count:
+              description: Total matching readable concepts, independent of offset and limit.
+              schema:
+                type: integer
+            X-Offset:
+              schema:
+                type: integer
+            X-Limit:
+              description: Effective page size; omitted when neither offset nor limit is supplied.
+              schema:
+                type: integer
+            X-Has-More:
+              schema:
+                type: boolean
+            X-Next-Offset:
+              description: Absent on the last page.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BusinessConceptOption"
+        422:
+          description: Invalid query parameters or body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessConceptQueryValidationError"
+        500:
+          description: Atlan search or response-mapping failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemError"
+  /v1/business-concepts/validate:
+    post:
+      tags: [DataCatalogPlugin]
+      summary: Validate that terms are still available
+      description: |
+        Each selected object is valid when an active glossary term with its `id` (GUID)
+        exists in Atlan and, when `queryParameters.glossaryQualifiedName` is set, belongs
+        to that glossary. Request and response shapes match the Witboost Custom URL Picker
+        validation API.
+      operationId: validateBusinessConceptOptions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BusinessConceptValidationRequest"
+      responses:
+        200:
+          description: All selected terms are available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessConceptValidationResult"
+        400:
+          description: One or more selected terms are no longer available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessConceptValidationErrors"
+        422:
+          description: Invalid body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessConceptQueryValidationError"
+        500:
+          description: Atlan search failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemError"
   /v1/entity/reference:
     get:
       tags:
@@ -297,7 +489,240 @@ paths:
               schema:
                 $ref: "#/components/schemas/SystemError"
 components:
+  securitySchemes:
+    adapterApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Optional at deployment level; independent of Atlan credentials.
   schemas:
+    ConceptId:
+      type: string
+      minLength: 1
+      description: Complete original Atlan concept URL, preserved exactly in response id.
+    LookupRequest:
+      type: object
+      additionalProperties: false
+      required: [identifiers]
+      properties:
+        identifiers:
+          type: array
+          minItems: 1
+          description: Complete configured-tenant /assets/{guid} URLs, optionally ending in /overview.
+          items: {$ref: "#/components/schemas/ConceptId"}
+    ResolveResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            oneOf:
+              - {$ref: "#/components/schemas/ResolvedConcept"}
+              - {$ref: "#/components/schemas/NotFoundConcept"}
+              - {$ref: "#/components/schemas/UnavailableConcept"}
+            discriminator:
+              propertyName: status
+              mapping:
+                resolved: "#/components/schemas/ResolvedConcept"
+                not_found: "#/components/schemas/NotFoundConcept"
+                error: "#/components/schemas/UnavailableConcept"
+    ResolvedConcept:
+      type: object
+      additionalProperties: false
+      required: [id, status, label, url]
+      properties:
+        id: {$ref: "#/components/schemas/ConceptId"}
+        status: {type: string, enum: [resolved]}
+        label: {type: string, minLength: 1}
+        url: {type: string, format: uri, pattern: '^https?://'}
+    NotFoundConcept:
+      type: object
+      additionalProperties: false
+      required: [id, status]
+      properties:
+        id: {$ref: "#/components/schemas/ConceptId"}
+        status: {type: string, enum: [not_found]}
+    UnavailableConcept:
+      type: object
+      additionalProperties: false
+      required: [id, status, code]
+      properties:
+        id: {$ref: "#/components/schemas/ConceptId"}
+        status: {type: string, enum: [error]}
+        code: {type: string, enum: [UPSTREAM_UNAVAILABLE]}
+    RequestError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [INVALID_REQUEST, UNAUTHENTICATED, FORBIDDEN, RATE_LIMITED, INTERNAL_ERROR, UPSTREAM_UNAVAILABLE]
+        message: {type: string, minLength: 1}
+    BusinessConceptPage:
+      type: object
+      required: [items, pagination]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/BusinessConcept"
+        pagination:
+          $ref: "#/components/schemas/BusinessConceptPagination"
+    BusinessConcept:
+      type: object
+      required: [id, type, name, qualifiedName, glossary, url, categories]
+      properties:
+        id:
+          type: string
+          description: Atlan term or category GUID.
+        type:
+          $ref: "#/components/schemas/BusinessConceptType"
+        name:
+          type: string
+        qualifiedName:
+          type: string
+        description:
+          type: string
+          nullable: true
+          default: null
+        glossary:
+          $ref: "#/components/schemas/BusinessConceptGlossary"
+        url:
+          type: string
+        categories:
+          type: array
+          description: Direct category references for a term; empty for a category item.
+          items:
+            $ref: "#/components/schemas/BusinessConceptCategory"
+    BusinessConceptType:
+      type: string
+      enum: [TERM, CATEGORY]
+    BusinessConceptCategory:
+      type: object
+      required: [id, name, qualifiedName]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        qualifiedName:
+          type: string
+    BusinessConceptGlossary:
+      type: object
+      required: [qualifiedName]
+      properties:
+        qualifiedName:
+          type: string
+    BusinessConceptPagination:
+      type: object
+      required: [offset, limit, total, hasMore, nextOffset]
+      properties:
+        offset:
+          type: integer
+        limit:
+          type: integer
+        hasMore:
+          type: boolean
+        total:
+          type: integer
+          minimum: 0
+          description: Total readable terms and categories matching the search filters, independent of offset and limit.
+        nextOffset:
+          type: integer
+          nullable: true
+    BusinessConceptQueryValidationError:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: array
+          items:
+            type: object
+            required: [loc, msg, type]
+            properties:
+              loc:
+                type: array
+                items:
+                  oneOf:
+                    - type: string
+                    - type: integer
+              msg:
+                type: string
+              type:
+                type: string
+    BusinessConceptOption:
+      description: Glossary term with a flat category label.
+      allOf:
+        - $ref: "#/components/schemas/BusinessConcept"
+        - type: object
+          required: [category]
+          properties:
+            category:
+              type: string
+              description: Comma-separated names of the term's direct categories; empty if none.
+    BusinessConceptSearchQuery:
+      allOf:
+        - $ref: "#/components/schemas/BusinessConceptQuery"
+        - type: object
+          properties:
+            includeCategories:
+              type: boolean
+              default: false
+    BusinessConceptQuery:
+      type: object
+      properties:
+        glossaryQualifiedName:
+          type: string
+          minLength: 1
+          nullable: true
+          default: null
+          description: Optional Atlan glossary qualifiedName, not display name or GUID.
+    BusinessConceptSelection:
+      type: object
+      required: [id]
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          nullable: true
+          default: null
+    BusinessConceptValidationRequest:
+      type: object
+      required: [selectedObjects]
+      properties:
+        selectedObjects:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/BusinessConceptSelection"
+        queryParameters:
+          $ref: "#/components/schemas/BusinessConceptQuery"
+    BusinessConceptValidationResult:
+      type: object
+      required: [valid]
+      properties:
+        valid:
+          type: boolean
+    BusinessConceptValidationErrors:
+      type: object
+      required: [errors]
+      properties:
+        errors:
+          type: array
+          items:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
     ValidationStatus:
       type: object
       required:
